@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "hud": {
+    "scale": 1,
+    "rollMode": "normal",
+    "maintenanceIntervalMs": 8000,
+    "mjTokenSyncFastDelaysMs": [0, 50, 120, 260, 520, 1000, 1700]
+  },
+  "debug": {
+    "historyMax": 180
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "baseUrl": "https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/",
+  "pattern": "{name}%20(96x96).png",
+  "notes": "Le HUD conserve son fallback embarqué si ce manifeste est absent."
+}

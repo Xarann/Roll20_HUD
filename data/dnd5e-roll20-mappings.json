@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "sheet": "D&D 5E by Roll20",
+  "sections": {
+    "npcTraits": "repeating_npctrait",
+    "npcActions": "repeating_npcaction",
+    "npcReactions": "repeating_npcreaction",
+    "npcLegendaryActions": "repeating_npcaction-l",
+    "inventory": "repeating_inventory",
+    "attacks": "repeating_attack"
+  },
+  "rollActions": {
+    "npcTrait": "npc_roll_output",
+    "npcAction": "npc_action",
+    "npcLegendaryAction": "npc_action"
+  }
+}

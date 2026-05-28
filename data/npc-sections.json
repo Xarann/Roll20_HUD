@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "sections": [
+    {
+      "key": "npcTraits",
+      "label": "Traits",
+      "repeatingSection": "repeating_npctrait",
+      "rollAction": "npc_roll_output",
+      "hudColor": "blue"
+    },
+    {
+      "key": "npcLegendaryActions",
+      "label": "Actions légendaires",
+      "repeatingSection": "repeating_npcaction-l",
+      "rollAction": "npc_action",
+      "hudColor": "gold"
+    }
+  ]
+}

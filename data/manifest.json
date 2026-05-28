@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "version": "2026.05.29-1",
+  "minHudVersion": "8.20",
+  "assetsBase": "https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/",
+  "description": "Données externes cacheables pour Roll20 HUD Companion.",
+  "files": [
+    {
+      "key": "iconsManifest",
+      "url": "icons-manifest.json",
+      "sha256": ""
+    },
+    {
+      "key": "hudDefaults",
+      "url": "hud-defaults.json",
+      "sha256": ""
+    },
+    {
+      "key": "roll20Mappings",
+      "url": "dnd5e-roll20-mappings.json",
+      "sha256": ""
+    },
+    {
+      "key": "npcSections",
+      "url": "npc-sections.json",
+      "sha256": ""
+    }
+  ]
+}
