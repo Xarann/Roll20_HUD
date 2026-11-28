@@ -1,0 +1,34 @@
+# Migration 9.0 — checkpoint 1
+
+Status: work in progress. Do not merge as a completed React migration.
+
+## Source and guarantees
+
+- Historical GitHub baseline: `dff18e509265d293a3e5c3a6cd004f64da94d2b3` (8.08).
+- Imported user-provided 8.20: `7ef04262e756fa9e6f94f60a4f513c6d12cb066c`, exact original blob `959fb07013302464e7e96be05af81cbd6ddc956a`.
+- 8.21 fixes viewport recovery, bounded dragging, reset button and Ctrl+Alt+H, resize and scale validation; debug version is corrected.
+- The TypeScript viewport function is now the source of truth for its generated region in the legacy userscript. This is a transitional build, not a React bundle.
+- The Tampermonkey metadata and the legacy Roll20 model access are preserved. No production campaign was used for tests.
+
+## Local qualification
+
+Node 22.16.0, TypeScript 5.8.3, Python 3.13, Playwright 1.57.0 with system Chromium.
+
+1. `npm install --ignore-scripts` (requires registry access)
+2. `npm run build` — regenerate the typed region
+3. `npm test` — generated-source parity, full userscript syntax check, six geometry unit cases
+4. `python -m pip install -r requirements-test.txt`
+5. `python -m playwright install chromium`
+6. `python tests/test_hud.py` — ten isolated browser checks; optionally set CHROMIUM_PATH to an installed executable
+
+The current checkpoint passed 6 unit cases and 10 browser checks. The browser test uses a mock localStorage and an empty document; all network calls are blocked. The local npm registry lookup failed with EAI_AGAIN, so the preinstalled compiler was used via NODE_PATH. Package-lock generation and a fresh dependency install have not yet been verified.
+
+## Next stages and release gates
+
+1. Capture business behavior in fixtures: PJ/MJ selection, HP, rolls, spells, equipment, resources, modifiers and currency.
+2. Isolate Roll20 internals behind typed adapters, define explicit read/write and event contracts, and verify asynchronous character and equipment transitions.
+3. Extract state and domain logic; keep Roll20's authoritative data and worker behavior intact.
+4. Introduce a verified React build using a single bundled userscript, no CDN dependency for React; migrate panels incrementally against existing UI and action contracts.
+5. Exercise small/large viewports, keyboard navigation, popup focus, cache invalidation, event cleanup, and performance; qualify actual Roll20 PJ/MJ, including Jumpgate, in an authorized test campaign before release.
+
+Do not claim complete migration or real Roll20 compatibility from the isolated tests.
