@@ -1,0 +1,13 @@
+{
+  "name": "roll20-hud",
+  "version": "8.21.0",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/build.mjs --check && node --check roll20_hud.user.js",
+    "test": "npm run check && node --test tests/viewport.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.8.3"
+  }
+}

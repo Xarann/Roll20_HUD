@@ -8265,6 +8265,19 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     root.style.transform = `translate(calc(-50% + ${HUD_SHIFT_RIGHT_PERCENT}% + ${HUD_DRAG_X}px), ${HUD_DRAG_Y}px) scale(${SCALE})`;
   }
 
+  // BEGIN GENERATED: viewport.ts
+  "use strict";
+  function getHudViewportCorrection(bounds, width, height, margin = 4) {
+      const axis = (start, end, extent) => end - start > extent - 2 * margin
+          ? margin - start
+          : Math.max(margin - start, Math.min(0, extent - margin - end));
+      return {
+          dx: axis(bounds.left, bounds.right, width),
+          dy: axis(bounds.top, bounds.bottom, height),
+      };
+  }
+  // END GENERATED: viewport.ts
+
   // Bounds use rendered CSS pixels, including the HUD scale and transform origin.
   function constrainHudPosition(persist = false) {
     const rect = root.getBoundingClientRect();
@@ -8277,9 +8290,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const height = document.documentElement.clientHeight;
     if (!width || !height || !rect.width || !rect.height) return;
     const margin = 4;
-    // Oversized layouts keep the left/top controls reachable rather than oscillating.
-    const dx = right - left > width - 2 * margin ? margin - left : Math.max(margin - left, Math.min(0, width - margin - right));
-    const dy = bottom - top > height - 2 * margin ? margin - top : Math.max(margin - top, Math.min(0, height - margin - bottom));
+    const { dx, dy } = getHudViewportCorrection({ left, top, right, bottom }, width, height, margin);
     if (dx || dy) {
       HUD_DRAG_X += dx;
       HUD_DRAG_Y += dy;
