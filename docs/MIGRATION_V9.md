@@ -72,3 +72,7 @@ All twelve popup sections are implemented as typed React components: settings, t
 ## Checkpoint 8 — toolbar and lifecycle
 
 React alpha.3 renders the toolbar shell as JSX in addition to all twelve popups. Its one-time static shell deliberately preserves the imperative legacy controller for dynamic HP, status, role and labels; this is a staged boundary, not a fully React-controlled state store. Native DOM listeners share an AbortController; retry timers and animation frames are tracked, canvas hooks and token-editor wrappers have disposal callbacks, late prefetch callbacks are ignored, and duplicate HUD installation is refused. Debug dispose removes DOM, timers, handlers and the React roots. A normal pagehide disposes the instance (bfcache pagehide preserves it). The existing native integration is not assumed to be portable to all Roll20 versions.
+
+## Checkpoint 9 — live React toolbar state and qualification handoff
+
+The toolbar now renders changing vital values, active roll mode, role, confirmed token label, expanded panel and synchronization status from a dedicated typed view state. React owns these attributes in the alpha; separate permanently empty popup hosts isolate popup roots. Native domain actions still run in the compatibility controller. A mixed equipment burst containing native worker activity no longer permits fallback retries to overwrite the authoritative weight. The release gate and rollback procedure are in [QUALIFICATION.md](QUALIFICATION.md). Alpha.4 is intended for final offline qualification, not unconditional production release.

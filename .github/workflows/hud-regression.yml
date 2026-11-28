@@ -32,7 +32,7 @@ jobs:
       - run: python tests/test_hud.py
         env:
           HUD_SCRIPT: dist/roll20-hud-react.user.js
-          HUD_EXPECTED_VERSION: 9.0.0-alpha.3
+          HUD_EXPECTED_VERSION: 9.0.0-alpha.4
       - run: python tests/test_business.py
         env:
           HUD_SCRIPT: dist/roll20-hud-react.user.js

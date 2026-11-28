@@ -96,6 +96,28 @@ def run(browser):
     page.close()
 
     page, errors = setup(browser)
+    page.evaluate("""name => {
+        const input = document.createElement('input');
+        input.type='checkbox'; input.name='attr_'+name; input.value='1';
+        const sheet=document.createElement('div'); sheet.dataset.characterid='a';
+        sheet.append(input); document.body.append(sheet);
+        input.addEventListener('change',()=>setTimeout(()=>{
+            fixture.a.attribs.models.find(a=>a.get('name')===name).set('current','1');
+            fixture.a.attribs.models.find(a=>a.get('name')==='weighttotal').set('current','42');
+        },150));
+    }""", A)
+    page.evaluate("""([a,b]) => {
+        document.querySelector(a).click();
+        document.querySelector(b).click();
+    }""",[selector(A),selector(B)])
+    settle(page)
+    assert attr(page,'a',A)=='1' and attr(page,'a',B)=='1'
+    assert attr(page,'a','weighttotal')=='42'
+    assert not errors,errors
+    print('PASS mixed native/fallback burst preserves authoritative worker weight')
+    page.close()
+
+    page, errors = setup(browser)
     click(page, selector(A))
     page.evaluate('window.__ROLL20_HUD_DEBUG__.hardRefresh()')
     settle(page)

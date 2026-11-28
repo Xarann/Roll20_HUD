@@ -12,7 +12,7 @@
 
 Custom Tampermonkey HUD for Roll20 designed for fast, map-first gameplay.
 
-Single maintained script: `roll20_hud.user.js`
+Stable installation: `roll20_hud.user.js`. Development branch: React 9 alpha, compiled into a standalone userscript.
 
 ---
 
@@ -107,10 +107,11 @@ This HUD puts key actions directly on the map to reduce clicks and speed up play
 
 ## 🛠️ Development
 
-- `npm run build:full`
-- `npm run check:full`
-- `npm run migrate:full`
-- `npm run verify:flags`
+- `npm ci --ignore-scripts`
+- `npm run build` — regenerate TypeScript regions / régénérer les régions TypeScript
+- `npm test` — syntax, generation parity, unit tests / syntaxe, génération, tests unitaires
+- `npm run build:react` — standalone alpha in `dist/roll20-hud-react.user.js`
+- See [qualification / procédure de validation](docs/QUALIFICATION.md).
 
 ---
 
@@ -134,7 +135,7 @@ MIT
 
 HUD Tampermonkey personnalisé pour Roll20, conçu pour jouer vite directement sur la map.
 
-Script unique maintenu : `roll20_hud.user.js`
+Installation stable : `roll20_hud.user.js`. Branche de développement : alpha React 9, compilée en userscript autonome.
 
 ---
 
@@ -230,10 +231,11 @@ Ce HUD place les actions clés directement sur la map pour réduire les clics et
 
 ## 🛠️ Développement
 
-- `npm run build:full`
-- `npm run check:full`
-- `npm run migrate:full`
-- `npm run verify:flags`
+- `npm ci --ignore-scripts`
+- `npm run build` — regenerate TypeScript regions / régénérer les régions TypeScript
+- `npm test` — syntax, generation parity, unit tests / syntaxe, génération, tests unitaires
+- `npm run build:react` — standalone alpha in `dist/roll20-hud-react.user.js`
+- See [qualification / procédure de validation](docs/QUALIFICATION.md).
 
 ---
 

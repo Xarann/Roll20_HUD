@@ -183,6 +183,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   let SHEET_DOCUMENT_CACHE = [];
   const EQUIPMENT_PENDING_STATE_TTL_MS = 8000;
   const EQUIPMENT_PENDING_STATES = new Map();
+  let EQUIPMENT_NATIVE_BURST = false;
   let TOOLTIP_RAF = null;
   let TOOLTIP_PENDING = null;
   const HUD_DEBUG_HISTORY_MAX = 180;
@@ -5320,6 +5321,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function clearEquipmentSync() {
     EQUIPMENT_SYNC_QUEUE.clear();
     EQUIPMENT_PENDING_STATES.clear();
+    EQUIPMENT_NATIVE_BURST = false;
   }
 
   function pruneEquipmentPendingStates() {
@@ -5489,6 +5491,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       return Boolean(attr && sheetCheckboxValue(attr.get('current')) === Boolean(checked));
     };
 
+    if (!EQUIPMENT_SYNC_QUEUE.size()) EQUIPMENT_NATIVE_BURST = false;
+    if (opts.nativeSheetSynced) EQUIPMENT_NATIVE_BURST = true;
     setEquipmentPendingState(char, attrName, checked);
     setHudSyncStatus('sync', 'Synchronisation equipement');
 
@@ -5510,7 +5514,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (getSelectedChar() !== char) return false;
       if (observedModelMatches()) clearEquipmentPendingState(char, attrName);
       // The fallback path retains its existing weight recomputation contract.
-      if (!opts.nativeSheetSynced) recomputeInventoryWeightTotal(char);
+      if (!opts.nativeSheetSynced && !EQUIPMENT_NATIVE_BURST) recomputeInventoryWeightTotal(char);
 
       renderHpState();
       if (currentSection === 'equipment' && currentPopup) refreshOpenPopupContent('equipment', { force: true });
@@ -5518,6 +5522,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       return true;
     }, (result, error) => {
       clearEquipmentPendingState(char, attrName);
+      if (!EQUIPMENT_SYNC_QUEUE.size()) EQUIPMENT_NATIVE_BURST = false;
       if (getSelectedChar() !== char) return;
       invalidateRepeatingSectionCacheForAttrName(char, attrName);
       if (currentSection === 'equipment' && currentPopup) refreshOpenPopupContent('equipment', { force: true });
