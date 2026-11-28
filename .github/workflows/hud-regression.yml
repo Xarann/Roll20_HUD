@@ -2,14 +2,12 @@ name: HUD regression
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [feat/v9-react-typescript]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   regression:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
