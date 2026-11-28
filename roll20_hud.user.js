@@ -8459,8 +8459,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         if(!host) throw new Error('Missing React popup host: '+sec);
         return host;
       }
-      return popupHost || el;
-      return;
+      return popupHost || toggleElement;
     }
     if (sec === 'settings' || sec === 'characters' || sec === 'currency') {
       return toggleElement.closest?.('.tm-toggle-anchor') || toggleElement.parentElement || toggleElement;

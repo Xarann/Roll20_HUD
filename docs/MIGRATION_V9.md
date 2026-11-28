@@ -80,3 +80,5 @@ The toolbar now renders changing vital values, active roll mode, role, confirmed
 ## Checkpoint 10 — simplify build integration and measure offline rendering
 
 The UI adapter is now an explicit optional dependency in the source controller. The React build no longer patches eight legacy function bodies or slices the toolbar markup out of the source; it injects the bundled view adapter at one marker and sets separate userscript metadata. The compatibility build uses the same source with a null view adapter. The CI also records comparable popup-open timings and DOM sizes from a populated offline fixture and verifies byte-identical rebuilds with SHA-256. These measurements are descriptive rather than real-game performance guarantees.
+
+The final static review corrects the fallback popup host identifier and adds three pure view-state tests for independent initial state, no-op identity and immutable updates.
