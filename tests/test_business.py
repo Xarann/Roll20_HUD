@@ -44,8 +44,8 @@ def fixture(browser, gm, restricted=False, inventory=False):
       const token = model({id: 'token', type: 'graphic', name: 'Monster token', represents: 'n', bar3_value: '9'});
       window.currentPlayer = model({id: 'p1', is_gm: gm});
       window.Campaign = {characters: {models: [a, b, n]}, activePage: () => ({graphics: {models: [token]}})};
-      window.d20 = {engine: {canvas: {getActiveObjects: () => gm ? [token] : [], on() {}}}};
-      window.fixture = {a, b, n, token, attr: (char, name) => char.attribs.models.find(attr => attr.get('name') === name)?.get('current')};
+      window.d20 = {engine: {canvas: {getActiveObjects: () => fixture.selection, on() {}}}};
+      window.fixture = {a, b, n, token, selection: gm ? [token] : [], model, attr: (char, name) => char.attribs.models.find(attr => attr.get('name') === name)?.get('current')};
     }''', gm)
     if restricted:
         page.evaluate("""() => {

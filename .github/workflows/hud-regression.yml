@@ -25,6 +25,7 @@ jobs:
       - run: python tests/test_hud.py
       - run: python tests/test_business.py
       - run: python tests/test_equipment.py
+      - run: python tests/test_tokens.py
       - run: python tests/test_hud.py
         env:
           HUD_SCRIPT: dist/roll20-hud-react.user.js
@@ -33,6 +34,9 @@ jobs:
         env:
           HUD_SCRIPT: dist/roll20-hud-react.user.js
       - run: python tests/test_equipment.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+      - run: python tests/test_tokens.py
         env:
           HUD_SCRIPT: dist/roll20-hud-react.user.js
       - uses: actions/upload-artifact@v4

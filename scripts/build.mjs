@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL('../', import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), 'roll20-hud-'));
 const output = join(root, 'roll20_hud.user.js');
-const regions = ['viewport.ts', 'roll20/models.ts', 'roll20/equipment-queue.ts'];
+const regions = ['viewport.ts', 'roll20/models.ts', 'roll20/equipment-queue.ts', 'roll20/tokens.ts'];
 try {
   const source = readFileSync(output, 'utf8');
   const newline = source.includes('\r\n') ? '\r\n' : '\n';

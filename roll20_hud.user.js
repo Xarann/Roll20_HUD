@@ -52,6 +52,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   let SELECTED_SPELL_KEY = '';
   let SELECTED_EQUIPMENT_CATEGORY = '';
   let LAST_POINTED_GRAPHIC_MODEL = null;
+  let LAST_SYNCED_MJ_TOKEN = null;
+  let LAST_SYNCED_MJ_CHARACTER = null;
+  let LAST_RENDERED_HP_CHAR = null;
+  let LAST_RENDERED_HP_TOKEN = null;
+  let CURRENT_POPUP_CHAR = null;
   let LAST_TOKEN_EDITOR_SELECTION = null;
   let LAST_UI_OVERLAY_SELECTION = null;
   let MJ_TOKEN_SYNC_TIMER = null;
@@ -322,6 +327,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function getSelectedChar() {
+    if (isCurrentPlayerGm()) return setLockedCharacter(getCharacterFromSelectedToken());
     const chars = getAvailableCharacters();
     if (!chars.length) {
       setLockedCharacter(null);
@@ -1069,38 +1075,92 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     );
   }
 
-  function setGraphicField(graphicModel, field, value) {
-    if (!graphicModel || !field) return false;
-
-    let changed = false;
-    try {
-      if (typeof graphicModel.get === 'function') {
-        const current = graphicModel.get(field);
-        if (String(current ?? '') !== String(value ?? '')) {
-          if (typeof graphicModel.set === 'function') {
-            graphicModel.set(field, value);
-            changed = true;
+  // BEGIN GENERATED: roll20/tokens.ts
+  "use strict";
+  function roll20SelectionEntries(engine) {
+      try {
+          const canvas = engine?.canvas;
+          if (typeof canvas?.getActiveObjects === 'function') {
+              const entries = canvas.getActiveObjects();
+              return Array.isArray(entries) ? entries : [];
           }
-        }
-      } else if (Object.prototype.hasOwnProperty.call(graphicModel, field)) {
-        if (String(graphicModel[field] ?? '') !== String(value ?? '')) {
-          graphicModel[field] = value;
-          changed = true;
-        }
-      } else if (graphicModel.attributes && typeof graphicModel.attributes === 'object') {
-        if (String(graphicModel.attributes[field] ?? '') !== String(value ?? '')) {
-          graphicModel.attributes[field] = value;
-          changed = true;
-        }
+          const raw = typeof canvas?.getActiveObject === 'function'
+              ? canvas.getActiveObject()
+              : typeof engine?.selected === 'function' ? engine.selected() : engine?.selected;
+          if (raw == null)
+              return [];
+          if (Array.isArray(raw))
+              return raw;
+          const group = raw;
+          if (typeof group.getObjects === 'function') {
+              const entries = group.getObjects();
+              return Array.isArray(entries) ? entries : [];
+          }
+          if (Array.isArray(group.models))
+              return group.models;
+          if (Array.isArray(group._objects))
+              return group._objects;
+          return [raw];
       }
-    } catch (_error) {}
+      catch {
+          return [];
+      }
+  }
+  function roll20SingleSelection(entries, resolve) {
+      return entries.length === 1 ? resolve(entries[0]) : null;
+  }
+  function roll20WriteBarField(model, field, value) {
+      if (!/^bar[123]_(?:link|value|max)$/.test(field) || typeof model?.get !== 'function' || typeof model.set !== 'function')
+          return false;
+      if (String(model.get(field) ?? '') === value)
+          return false;
+      model.set(field, value);
+      return true;
+  }
+  // END GENERATED: roll20/tokens.ts
 
-    return changed;
+  function resolveConfirmedGraphic(entry) {
+    if (entry == null) return null;
+    const valid = model => Boolean(model && typeof model.get === 'function' && getGraphicModelId(model) && isGraphicLikeCandidate(model));
+    if (typeof entry === 'object') {
+      const candidates = [...new Set([entry.model, entry._model, entry].filter(valid))];
+      if (candidates.length === 1) return candidates[0];
+      if (candidates.length > 1) return null;
+    }
+    const id = typeof entry === 'string' || typeof entry === 'number'
+      ? normalizeReferenceId(entry)
+      : normalizeReferenceId(entry?.tokenId || entry?.id || entry?._id);
+    if (!id) return null;
+    const pages = [];
+    for (const campaign of [window.Campaign, window.d20?.Campaign]) {
+      try {
+        const page = typeof campaign?.activePage === 'function' ? campaign.activePage() : campaign?.activePage;
+        if (page) pages.push(page);
+      } catch (_error) {}
+    }
+    const models = [...new Set(pages.flatMap(getGraphicModelsFromPage))].filter(model => valid(model) && getGraphicModelId(model) === id);
+    return models.length === 1 ? models[0] : null;
+  }
+
+  function getConfirmedMjTokenModel() {
+    if (!isCurrentPlayerGm()) return null;
+    return roll20SingleSelection(roll20SelectionEntries(window.d20?.engine), resolveConfirmedGraphic);
+  }
+
+  function setGraphicField(graphicModel, field, value) {
+    if (getConfirmedMjTokenModel() !== graphicModel) return false;
+    try {
+      return roll20WriteBarField(graphicModel, field, String(value));
+    } catch (error) {
+      pushHudDebugEvent('token:write-error', { field, error: String(error) }, { dedupeMs: 0 });
+      return false;
+    }
   }
 
   function syncSelectedTokenAttrLinksForMj(graphicModel, representedChar) {
     if (!isCurrentPlayerGm()) return false;
-    if (!graphicModel || !representedChar) return false;
+    if (!graphicModel || !representedChar || getConfirmedMjTokenModel() !== graphicModel ||
+        getCharacterIdFromGraphicModel(graphicModel) !== getCharacterId(representedChar)) return false;
 
     const isNpc = getCharacterSheetType(representedChar) === 'npc';
     const wrongToRight = isNpc
@@ -1127,9 +1187,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (linkedName === 'npc_hp' || linkedName === 'hp') {
         if (!targetHpAttr) return;
         const targetId = normalizeReferenceId(targetHpAttr.id || targetHpAttr.get('_id'));
-        if (targetId && targetId !== linkRaw) {
-          changed = setGraphicField(graphicModel, linkField, targetId) || changed;
-        }
+        if (!targetId || targetId === linkRaw) return;
+        if (!setGraphicField(graphicModel, linkField, targetId)) return;
+        changed = true;
         const current = String(targetHpAttr.get('current') || '').trim();
         const max = String(targetHpAttr.get('max') || '').trim();
         if (current) changed = setGraphicField(graphicModel, valueField, current) || changed;
@@ -1139,9 +1199,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (linkedName === 'npc_ac' || linkedName === 'ac') {
         if (!targetAcAttr) return;
         const targetId = normalizeReferenceId(targetAcAttr.id || targetAcAttr.get('_id'));
-        if (targetId && targetId !== linkRaw) {
-          changed = setGraphicField(graphicModel, linkField, targetId) || changed;
-        }
+        if (!targetId || targetId === linkRaw) return;
+        if (!setGraphicField(graphicModel, linkField, targetId)) return;
+        changed = true;
         const current = String(targetAcAttr.get('current') || '').trim();
         if (current) changed = setGraphicField(graphicModel, valueField, current) || changed;
       }
@@ -1151,10 +1211,12 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     if (changed) {
       try {
-        if (typeof graphicModel.save === 'function') {
+        if (getConfirmedMjTokenModel() === graphicModel && typeof graphicModel.save === 'function') {
           graphicModel.save();
         }
-      } catch (_error) {}
+      } catch (error) {
+        pushHudDebugEvent('token:save-error', { error: String(error) }, { dedupeMs: 0 });
+      }
     }
 
     return changed;
@@ -1237,62 +1299,29 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function getCharacterFromSelectedToken() {
-    const chars = getAvailableCharacters();
-    if (!chars.length) return null;
-
-    const byId = new Map();
-    chars.forEach((char) => {
-      const id = getCharacterId(char);
-      if (id) byId.set(id, char);
-    });
-
-    const selectedGraphics = getSelectedGraphicModels();
-    for (const graphic of selectedGraphics) {
-      const representedId = getCharacterIdFromGraphicModel(graphic);
-      if (!representedId) continue;
-      const found = byId.get(representedId);
-      if (found) return found;
-    }
-
-    const editorSnapshot = getTokenEditorSelectionSnapshot();
-    const snapshotRepresents = String(editorSnapshot?.represents || '').trim();
-    if (snapshotRepresents) {
-      const found = byId.get(snapshotRepresents);
-      if (found) return found;
-    }
-
-    const uiSnapshot = readUiOverlaySelectionSnapshot() || LAST_UI_OVERLAY_SELECTION;
-    if (uiSnapshot?.name) {
-      const fromUiName = findGraphicModelByName(uiSnapshot.name);
-      const fromUiRepId = getCharacterIdFromGraphicModel(fromUiName);
-      if (fromUiRepId) {
-        const found = byId.get(fromUiRepId);
-        if (found) return found;
-      }
-    }
-
-    return null;
+    const token = getConfirmedMjTokenModel();
+    const id = getCharacterIdFromGraphicModel(token);
+    if (!id) return null;
+    const matches = getAvailableCharacters().filter(char => getCharacterId(char) === id);
+    return matches.length === 1 ? matches[0] : null;
   }
 
   function syncHudCharacterFromSelectedToken() {
     if (!isCurrentPlayerGm()) return false;
-
-    const representedChar = getCharacterFromSelectedToken();
-    if (!representedChar) return false;
-
-    const representedId = getCharacterId(representedChar);
-    if (!representedId) return false;
-
-    const selectedGraphics = getSelectedGraphicModels();
-    selectedGraphics.forEach((graphic) => {
-      if (getCharacterIdFromGraphicModel(graphic) !== representedId) return;
-      syncSelectedTokenAttrLinksForMj(graphic, representedChar);
+    const token = getConfirmedMjTokenModel();
+    const char = getCharacterFromSelectedToken();
+    if (token && char) syncSelectedTokenAttrLinksForMj(token, char);
+    const changed = LAST_SYNCED_MJ_TOKEN !== token || LAST_SYNCED_MJ_CHARACTER !== char;
+    LAST_SYNCED_MJ_TOKEN = token;
+    LAST_SYNCED_MJ_CHARACTER = char;
+    setLockedCharacter(char);
+    if (!changed) return false;
+    invalidateRepeatingSectionCache();
+    refreshHudAfterCharacterSwitch();
+    prefetchCharacterAttributes(char, () => {
+      if (getSelectedChar() === char && getConfirmedMjTokenModel() === token) refreshHudForCurrentCharacter(false);
     });
-
-    const currentId = getCharacterId(getSelectedChar());
-    if (representedId === currentId) return false;
-
-    return selectHudCharacterById(representedId);
+    return true;
   }
 
   function clearMjTokenSyncBurst() {
@@ -2993,7 +3022,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
   function setCharAttrValue(char, name, value) {
     // Check access again at the time of writing, including delayed callbacks.
-    if (!char || !getAvailableCharacters().includes(char)) return false;
+    if (!char || !getAvailableCharacters().includes(char) || getSelectedChar() !== char) return false;
     const changed = roll20WriteAttribute(char, name, value);
     if (changed) invalidateRepeatingSectionCacheForAttrName(char, name);
     return changed;
@@ -3105,18 +3134,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function getMjSelectedTokenModel() {
-    if (!isCurrentPlayerGm()) return null;
-    if (typeof getSelectedGraphicModels !== 'function') return null;
-
-    const selected = getSelectedGraphicModels();
-    if (!Array.isArray(selected) || !selected.length) return null;
-
-    const withBar = selected.find((model) => {
-      const current = String(getGraphicField(model, ['bar3_value', 'bar3value']) || '').trim();
-      return Boolean(current);
-    });
-
-    return withBar || selected[0] || null;
+    return getConfirmedMjTokenModel();
   }
 
   function getMjSelectedTokenHpState() {
@@ -3133,38 +3151,30 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function adjustSelectedTokenHpCurrent(delta) {
+    if (!isCurrentPlayerGm()) return false;
+    // In MJ mode never fall back to a sheet write for an absent, ambiguous or unreadable token.
     const tokenState = getMjSelectedTokenHpState();
-    if (!tokenState?.tokenModel) return false;
-
-    const current = tokenState.hasCurrent ? tokenState.current : 0;
-    const char = getSelectedChar();
-    const max = char ? getPreferredHpMaxValue(char, getPreferredHpAttrModel(char)) : NaN;
-    let next = Math.max(0, current + delta);
-    if (Number.isFinite(max)) {
-      next = Math.min(next, max);
+    const token = tokenState?.tokenModel;
+    if (!token || !tokenState.hasCurrent || token !== LAST_RENDERED_HP_TOKEN) {
+      setHudSyncStatus('warn', 'Selection token non confirmee ou PV indisponibles');
+      return true;
     }
 
-    let changed = false;
-    if (typeof setGraphicField === 'function') {
-      changed = setGraphicField(tokenState.tokenModel, 'bar3_value', String(next)) || changed;
-    } else {
+    const char = getCharacterFromSelectedToken();
+    const tokenMax = parseIntSafe(getGraphicField(token, ['bar3_max', 'bar3max']), NaN);
+    const max = Number.isFinite(tokenMax) ? tokenMax : char ? getPreferredHpMaxValue(char, getPreferredHpAttrModel(char)) : NaN;
+    let next = Math.max(0, tokenState.current + delta);
+    if (Number.isFinite(max)) next = Math.min(next, Math.max(0, max));
+
+    if (getConfirmedMjTokenModel() !== token) return true;
+    if (setGraphicField(token, 'bar3_value', String(next))) {
       try {
-        if (typeof tokenState.tokenModel.set === 'function') {
-          const before = String(tokenState.tokenModel.get('bar3_value') || '').trim();
-          if (before !== String(next)) {
-            tokenState.tokenModel.set('bar3_value', String(next));
-            changed = true;
-          }
-        }
-      } catch (_error) {}
+        if (getConfirmedMjTokenModel() === token && typeof token.save === 'function') token.save();
+      } catch (error) {
+        pushHudDebugEvent('token:save-error', { error: String(error) }, { dedupeMs: 0 });
+        setHudSyncStatus('warn', 'Echec sauvegarde token');
+      }
     }
-
-    if (changed) {
-      try {
-        if (typeof tokenState.tokenModel.save === 'function') tokenState.tokenModel.save();
-      } catch (_error) {}
-    }
-
     return true;
   }
 
@@ -3181,7 +3191,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const hitDiceAttr = char ? getHitDiceAttrModel(char) : null;
 
     const maxRaw = char ? getPreferredHpMaxValue(char, hpAttr) : null;
-    const currentRaw = tokenHpState?.hasCurrent ? tokenHpState.current : hpAttr ? hpAttr.get('current') : null;
+    const currentRaw = isCurrentPlayerGm() ? (tokenHpState?.hasCurrent ? tokenHpState.current : null) : hpAttr ? hpAttr.get('current') : null;
     const tempRaw = hpTempAttr ? hpTempAttr.get('current') : null;
     const caRaw = acAttr ? acAttr.get('current') : null;
     const dvRaw = hitDiceAttr ? hitDiceAttr.get('current') : null;
@@ -3206,7 +3216,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function enforceCurrentHpCap() {
     const char = getSelectedChar();
     if (!char) return;
-    if (getMjSelectedTokenModel()) return;
+    if (isCurrentPlayerGm()) return;
 
     const hpAttr = getPreferredHpAttrModel(char);
     const maxValue = getPreferredHpMaxValue(char, hpAttr);
@@ -3216,12 +3226,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (!Number.isFinite(currentValue)) return;
     if (currentValue <= maxValue) return;
 
-    if (hpAttr) {
-      hpAttr.set('current', String(maxValue));
-      if (typeof hpAttr.save === 'function') hpAttr.save();
-    } else if (char.attribs && typeof char.attribs.create === 'function') {
-      char.attribs.create({ name: getPreferredHpAttrName(char), current: String(maxValue), max: String(maxValue) });
-    }
+    if (hpAttr) setCharAttrValue(char, String(hpAttr.get('name')), String(maxValue));
   }
 
   function updateVitalCell(type, label, value) {
@@ -3239,6 +3244,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function renderHpState() {
     enforceCurrentHpCap();
     const hp = getHpState();
+    LAST_RENDERED_HP_CHAR = getSelectedChar();
+    LAST_RENDERED_HP_TOKEN = getConfirmedMjTokenModel();
     updateVitalCell('max', 'HP Max', hp.max);
     updateVitalCell('current', 'HP Current', hp.current);
     updateVitalCell('temp', 'HP Temp', hp.temp);
@@ -3247,6 +3254,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function adjustHpValue(target, delta) {
+    if (getSelectedChar() !== LAST_RENDERED_HP_CHAR || getConfirmedMjTokenModel() !== LAST_RENDERED_HP_TOKEN) {
+      renderHpState();
+      setHudSyncStatus('warn', 'Cible modifiee : verifier le HUD avant action');
+      return;
+    }
     if (target === 'current' && adjustSelectedTokenHpCurrent(delta)) {
       renderHpState();
       return;
@@ -3285,12 +3297,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       }
     }
 
-    if (attr) {
-      attr.set('current', String(next));
-      if (typeof attr.save === 'function') attr.save();
-    } else if (char.attribs && typeof char.attribs.create === 'function') {
-      char.attribs.create({ name: attrName, current: String(next) });
-    }
+    setCharAttrValue(char, attr ? String(attr.get('name')) : attrName, String(next));
 
     renderHpState();
   }
@@ -3847,6 +3854,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function adjustResourceValue(valueAttr, maxAttr, delta) {
     const char = getSelectedChar();
     if (!char || !valueAttr) return;
+    if (CURRENT_POPUP_CHAR !== char) {
+      refreshOpenPopupContent('resource', { force: true });
+      setHudSyncStatus('warn', 'Cible modifiee : verifier le panneau avant action');
+      return;
+    }
 
     const valueModel = getCharAttrModel(char, valueAttr);
     const current = parseIntSafe(valueModel?.get('current'), 0);
@@ -3858,12 +3870,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       next = Math.min(next, maxValue);
     }
 
-    if (valueModel) {
-      valueModel.set('current', String(next));
-      if (typeof valueModel.save === 'function') valueModel.save();
-    } else if (char.attribs && typeof char.attribs.create === 'function') {
-      char.attribs.create({ name: valueAttr, current: String(next) });
-    }
+    setCharAttrValue(char, valueModel ? String(valueModel.get('name')) : valueAttr, String(next));
 
     if (currentSection === 'resource' && currentPopup) {
       refreshOpenPopupContent('resource', { force: true });
@@ -4476,8 +4483,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     const nextAc = baseAc + activeMod;
     if (nextAc !== currentAc) {
-      acAttr.set('current', String(nextAc));
-      if (typeof acAttr.save === 'function') acAttr.save();
+      if (!setCharAttrValue(char, String(acAttr.get('name')), String(nextAc))) return;
     }
 
     setCharAttrValue(char, HUD_AC_BASE_ATTR, String(baseAc));
@@ -8255,6 +8261,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (currentPopup) currentPopup.remove();
     currentPopup = null;
     currentSection = null;
+    CURRENT_POPUP_CHAR = null;
     syncPopupToggleAccessibility();
   }
 
@@ -8263,6 +8270,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     const opts = options || {};
     const content = buildPopupContent(currentSection);
+    CURRENT_POPUP_CHAR = getSelectedChar();
     if (!content) return false;
     if (!opts.force && currentPopup.innerHTML === content) return false;
 
@@ -8304,6 +8312,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     currentPopup = popup;
     currentSection = sec;
+    CURRENT_POPUP_CHAR = getSelectedChar();
     syncPopupToggleAccessibility();
     if (sec === 'settings') constrainHudPosition(true);
 
