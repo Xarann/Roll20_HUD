@@ -1,0 +1,72 @@
+name: HUD regression
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
+      - run: npm run build:react
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r requirements-test.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: python tests/test_hud.py
+      - run: python tests/test_business.py
+      - run: python tests/test_equipment.py
+      - run: python tests/test_tokens.py
+      - run: python tests/test_sheets.py
+      - run: python tests/test_panels.py
+      - run: python tests/test_lifecycle.py
+      - run: python tests/test_roll_mode.py
+      - run: python tests/test_hud.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+          HUD_EXPECTED_VERSION: 9.0.0-alpha.6
+      - run: python tests/test_business.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+      - run: python tests/test_equipment.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+      - run: python tests/test_tokens.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+      - run: python tests/test_sheets.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+      - run: python tests/test_panels.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+      - run: python tests/test_lifecycle.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+      - run: python tests/test_roll_mode.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+      - run: python tests/benchmark_popups.py
+      - run: |
+          sha256sum dist/roll20-hud-react.user.js > /tmp/roll20-hud.sha256
+          npm run build:react
+          sha256sum -c /tmp/roll20-hud.sha256
+          cp /tmp/roll20-hud.sha256 dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roll20-hud-react-alpha
+          path: |
+            dist/roll20-hud-react.user.js
+            package-lock.json
+            dist/qualification-metrics.json
+            dist/SHA256SUMS
+          if-no-files-found: error

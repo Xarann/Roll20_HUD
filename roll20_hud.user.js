@@ -1,13 +1,62 @@
 // ==UserScript==
 // @name         Roll20 HUD Next (Full)
 // @namespace    http://tampermonkey.net/
-// @version      8.08
-// @match        https://app.roll20.net/editor
+// @version      8.21
+// @match        https://app.roll20.net/editor/?viewas=
 // @grant        none
 // ==/UserScript==
 
+/*
+ * 8.20 HTML/CSS refactor (base 8.19) :
+ * - conserve la logique métier Roll20 et les contrats data-* de la 8.19 ;
+ * - normalise les boutons HTML (type="button") et l'état ARIA des panneaux ;
+ * - décrit le HUD principal comme une toolbar et les popups comme des régions nommées ;
+ * - centralise les libellés/accessibilité des panneaux ;
+ * - factorise les constantes visuelles via des CSS custom properties ;
+ * - conserve volontairement le rendu et la logique de synchronisation pour faciliter les tests.
+ */
+
 (function () {
   'use strict';
+  // Prevent competing instances (including stable + alpha) in one editor.
+  if (document.getElementById('tm-root')) return;
+  const HUD_REACT_VIEW = null; // HUD_REACT_VIEW
+  let HUD_DISPOSED = false;
+  const HUD_ABORT = new AbortController();
+  const HUD_TIMERS = new Set();
+  const HUD_FRAMES = new Set();
+  const HUD_CLEANUPS = [];
+  let HUD_MAINTENANCE_TIMER = null;
+
+  function hudLater(callback, delay) {
+    if (HUD_DISPOSED) return null;
+    const id = window.setTimeout(() => {
+      HUD_TIMERS.delete(id);
+      if (!HUD_DISPOSED) callback();
+    }, delay);
+    HUD_TIMERS.add(id);
+    return id;
+  }
+  function hudCancelTimer(id) {
+    window.clearTimeout(id);
+    HUD_TIMERS.delete(id);
+  }
+  function hudFrame(callback) {
+    if (HUD_DISPOSED) return null;
+    const id = window.requestAnimationFrame(() => {
+      HUD_FRAMES.delete(id);
+      if (!HUD_DISPOSED) callback();
+    });
+    HUD_FRAMES.add(id);
+    return id;
+  }
+  function hudCancelFrame(id) {
+    window.cancelAnimationFrame(id);
+    HUD_FRAMES.delete(id);
+  }
+  function listenHud(target, name, handler, options = false) {
+    target.addEventListener(name, handler, { ...(typeof options === 'boolean' ? { capture:options } : options), signal:HUD_ABORT.signal });
+  }
 
 /* ================= STATE ================= */
 
@@ -18,6 +67,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   let currentPopup = null;
   let currentSection = null;
   let SCALE = parseFloat(localStorage.getItem('tm_hud_scale') || '1');
+  SCALE = Number.isFinite(SCALE) ? Math.max(0.6, Math.min(1.6, SCALE)) : 1;
   let ROLL_MODE = localStorage.getItem('tm_roll_mode') || 'normal';
   const HUD_AC_BASE_ATTR = 'tm_hud_ac_base';
   const HUD_AC_PREV_MOD_ATTR = 'tm_hud_ac_prev_mod';
@@ -41,28 +91,223 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   let SELECTED_SPELL_KEY = '';
   let SELECTED_EQUIPMENT_CATEGORY = '';
   let LAST_POINTED_GRAPHIC_MODEL = null;
+  let LAST_SYNCED_MJ_TOKEN = null;
+  let LAST_SYNCED_MJ_CHARACTER = null;
+  let LAST_RENDERED_HP_CHAR = null;
+  let LAST_RENDERED_HP_TOKEN = null;
+  let CURRENT_POPUP_CHAR = null;
   let LAST_TOKEN_EDITOR_SELECTION = null;
   let LAST_UI_OVERLAY_SELECTION = null;
   let MJ_TOKEN_SYNC_TIMER = null;
+  // BEGIN GENERATED: roll20/equipment-queue.ts
+  "use strict";
+  function createHudEquipmentQueue() {
+      const jobs = new Map();
+      function cancel(key) {
+          const job = jobs.get(key);
+          if (!job)
+              return;
+          if (job.timer !== null)
+              clearTimeout(job.timer);
+          jobs.delete(key);
+      }
+      function clear() {
+          for (const key of jobs.keys())
+              cancel(key);
+      }
+      function start(key, delays, step, complete) {
+          if (!key || !delays.length)
+              return;
+          cancel(key);
+          const job = { timer: null };
+          jobs.set(key, job);
+          let attempt = 0;
+          function finish(result, error) {
+              if (jobs.get(key) !== job)
+                  return;
+              cancel(key);
+              complete(result, error);
+          }
+          function run() {
+              if (jobs.get(key) !== job)
+                  return;
+              job.timer = null;
+              let keepGoing;
+              try {
+                  keepGoing = step(attempt);
+              }
+              catch (error) {
+                  finish('error', error);
+                  return;
+              }
+              if (jobs.get(key) !== job)
+                  return;
+              if (!keepGoing) {
+                  finish('aborted');
+                  return;
+              }
+              attempt++;
+              if (attempt === delays.length) {
+                  finish('done');
+                  return;
+              }
+              job.timer = setTimeout(run, delays[attempt]);
+          }
+          // First attempt is immediate: another action must not cancel an unapplied write.
+          run();
+      }
+      return { start, cancel, clear, size: () => jobs.size };
+  }
+  // END GENERATED: roll20/equipment-queue.ts
+  const EQUIPMENT_SYNC_QUEUE = createHudEquipmentQueue();
   let MJ_CANVAS_SYNC_BOUND = false;
   let MJ_TOKEN_EDITOR_SYNC_BOUND = false;
+  let MJ_FAST_DOM_SELECTION_SYNC_BOUND = false;
+  let MJ_TOKEN_SYNC_BURST_TIMERS = [];
   let CHARACTER_FILTER_QUERY = localStorage.getItem('tm_character_filter') || '';
   let SPELL_SHOW_ALL = localStorage.getItem('tm_spell_show_all') === '1';
   const PREFETCHED_CHAR_IDS = new Set();
   const PREFETCH_PENDING_CHAR_IDS = new Set();
+  const PREFETCH_CALLBACKS_BY_CHAR_ID = new Map();
+  let HUD_SYNC_STATUS = 'sync';
+  let HUD_SYNC_REASON = 'Initialisation';
+  const HUD_MAINTENANCE_INTERVAL_MS = 8000;
+  const HUD_ROLL_MODE_POLL_MS = 500;
+  const MJ_TOKEN_SYNC_FAST_DELAYS_MS = [0, 50, 120, 260, 520, 1000, 1700];
+  const MJ_TOKEN_SYNC_BURST_DEDUPE_MS = 140;
+  const REPEATING_SECTION_CACHE_TTL_MS = 1200;
+  const REPEATING_SECTION_CACHE_MAX = 120;
+  const REPEATING_SECTION_CACHE = new Map();
+  let REPEATING_SECTION_CACHE_REV = 0;
+  let MJ_TOKEN_SYNC_BURST_LAST_AT = 0;
+  const SHEET_DOCUMENT_CACHE_TTL_MS = 500;
+  let SHEET_DOCUMENT_CACHE_AT = 0;
+  let SHEET_DOCUMENT_CACHE = [];
+  const EQUIPMENT_PENDING_STATE_TTL_MS = 8000;
+  const EQUIPMENT_PENDING_STATES = new Map();
+  let EQUIPMENT_NATIVE_BURST = false;
+  let TOOLTIP_RAF = null;
+  let TOOLTIP_PENDING = null;
+  const HUD_DEBUG_HISTORY_MAX = 180;
+  const HUD_DEBUG_HISTORY = [];
+  let HUD_DEBUG_LAST_SIGNATURE = '';
+  let HUD_DEBUG_LAST_AT = 0;
+
+  function cloneHudDebugDetail(detail) {
+    if (detail == null) return {};
+    try {
+      return JSON.parse(JSON.stringify(detail));
+    } catch (_error) {
+      return { value: String(detail) };
+    }
+  }
+
+  function pushHudDebugEvent(type, detail = null, options = null) {
+    const eventType = String(type || 'event').trim() || 'event';
+    const eventDetail = cloneHudDebugDetail(detail || {});
+    const opts = { dedupeMs: 350, ...(options || {}) };
+    const now = Date.now();
+    let signature = eventType;
+    try {
+      signature += `:${JSON.stringify(eventDetail).slice(0, 220)}`;
+    } catch (_error) {}
+
+    if (opts.dedupeMs > 0 && signature === HUD_DEBUG_LAST_SIGNATURE && now - HUD_DEBUG_LAST_AT < opts.dedupeMs) {
+      return null;
+    }
+
+    HUD_DEBUG_LAST_SIGNATURE = signature;
+    HUD_DEBUG_LAST_AT = now;
+
+    const event = {
+      at: new Date(now).toISOString(),
+      ms: now,
+      type: eventType,
+      detail: eventDetail,
+    };
+    HUD_DEBUG_HISTORY.push(event);
+    while (HUD_DEBUG_HISTORY.length > HUD_DEBUG_HISTORY_MAX) HUD_DEBUG_HISTORY.shift();
+    return event;
+  }
+
+  function getHudDebugHistory(limit = HUD_DEBUG_HISTORY_MAX) {
+    const count = Math.max(1, Math.min(HUD_DEBUG_HISTORY_MAX, parseIntSafe(limit, HUD_DEBUG_HISTORY_MAX)));
+    return HUD_DEBUG_HISTORY.slice(-count);
+  }
 
 /* ================= CHARACTER ================= */
 
-  function getPlayerId() {
-    return window.currentPlayer?.id;
+  // BEGIN GENERATED: roll20/models.ts
+  "use strict";
+  function roll20Read(model, key) {
+      try {
+          return typeof model?.get === 'function' ? model.get(key) : undefined;
+      }
+      catch {
+          return undefined;
+      }
   }
+  function roll20Models(collection) {
+      return Array.isArray(collection?.models)
+          ? collection.models.filter((model) => Boolean(model && typeof model === 'object' && typeof model.get === 'function'))
+          : [];
+  }
+  function roll20PlayerId(host) {
+      return String(host.currentPlayer?.id ?? '').trim();
+  }
+  function roll20IsGm(host) {
+      const value = roll20Read(host.currentPlayer, 'is_gm') ?? host.currentPlayer?.is_gm ?? host.is_gm;
+      return value === true || value === 1 || value === '1' || value === 'true';
+  }
+  function roll20CharacterId(model) {
+      return String(model?.id || roll20Read(model, '_id') || '').trim();
+  }
+  function roll20AvailableCharacters(host) {
+      const chars = roll20Models(host.Campaign?.characters);
+      if (roll20IsGm(host))
+          return chars;
+      const playerId = roll20PlayerId(host);
+      return chars.filter(char => {
+          const controllers = String(roll20Read(char, 'controlledby') ?? '').split(',').map(value => value.trim());
+          return controllers.includes('all') || Boolean(playerId && controllers.includes(playerId));
+      });
+  }
+  function roll20FindAttribute(char, name) {
+      if (!name)
+          return null;
+      const models = roll20Models(char?.attribs);
+      // A failed attribute lookup must not look like a missing attribute to a writer.
+      const exact = models.find(attr => attr.get('name') === name);
+      return exact ?? models.find(attr => String(attr.get('name') ?? '').toLowerCase() === name.toLowerCase()) ?? null;
+  }
+  function roll20WriteAttribute(char, name, value) {
+      if (!char || !name)
+          return false;
+      const attr = roll20FindAttribute(char, name);
+      if (attr) {
+          // Do not suppress mutation errors or claim server acknowledgement.
+          if (typeof attr.set !== 'function' || typeof attr.get !== 'function')
+              return false;
+          if (String(attr.get('current') ?? '') === String(value ?? ''))
+              return false;
+          attr.set('current', value);
+          if (typeof attr.save === 'function')
+              attr.save();
+          return true;
+      }
+      if (typeof char.attribs?.create !== 'function')
+          return false;
+      char.attribs.create({ name, current: value });
+      return true;
+  }
+  // END GENERATED: roll20/models.ts
 
   function isCurrentPlayerGm() {
-    return Boolean(window.currentPlayer?.get?.('is_gm') || window.currentPlayer?.is_gm || window.is_gm);
+    return roll20IsGm(window);
   }
 
   function getCharacterId(char) {
-    return String(char?.id || char?.get?.('_id') || '').trim();
+    return roll20CharacterId(char);
   }
 
   function getCharacterDisplayName(char) {
@@ -106,27 +351,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function getAvailableCharacters() {
-    const chars = window.Campaign?.characters?.models || [];
-    if (!chars.length) return [];
-
-    const playerId = getPlayerId();
-    const isGm = isCurrentPlayerGm();
-
-    const controlled = chars.filter((char) => {
-      if (!char) return false;
-      if (isGm) return true;
-
-      const controlledBy = String(char.get('controlledby') || '')
-        .split(',')
-        .map((value) => value.trim())
-        .filter(Boolean);
-
-      if (!controlledBy.length) return false;
-      if (controlledBy.includes('all')) return true;
-      return Boolean(playerId && controlledBy.includes(playerId));
-    });
-
-    return controlled.length ? controlled : chars;
+    return roll20AvailableCharacters(window);
   }
 
   function autoDetectCharacter() {
@@ -134,26 +359,35 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     return chars[0] || null;
   }
 
+  function setLockedCharacter(next) {
+    if (LOCKED_CHAR !== next) {
+      clearEquipmentSync();
+      LOCKED_CHAR = next;
+    }
+    return LOCKED_CHAR;
+  }
+
   function getSelectedChar() {
+    if (isCurrentPlayerGm()) return setLockedCharacter(getCharacterFromSelectedToken());
     const chars = getAvailableCharacters();
     if (!chars.length) {
-      LOCKED_CHAR = null;
+      setLockedCharacter(null);
       return null;
     }
 
     if (!LOCKED_CHAR) {
-      LOCKED_CHAR = autoDetectCharacter();
+      setLockedCharacter(autoDetectCharacter());
       return LOCKED_CHAR;
     }
 
     const lockedId = getCharacterId(LOCKED_CHAR);
     const updated = chars.find((char) => getCharacterId(char) === lockedId);
     if (updated) {
-      LOCKED_CHAR = updated;
+      setLockedCharacter(updated);
       return LOCKED_CHAR;
     }
 
-    LOCKED_CHAR = autoDetectCharacter();
+    setLockedCharacter(autoDetectCharacter());
     return LOCKED_CHAR;
   }
 
@@ -782,10 +1016,6 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       pushGraphicModel(raw);
     };
 
-    if (LAST_POINTED_GRAPHIC_MODEL) {
-      pushGraphicModel(LAST_POINTED_GRAPHIC_MODEL);
-    }
-
     try {
       const canvas = window.d20?.engine?.canvas;
       if (canvas && typeof canvas.getActiveObjects === 'function') {
@@ -860,6 +1090,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       }
     }
 
+    if (!results.length && LAST_POINTED_GRAPHIC_MODEL) {
+      pushGraphicModel(LAST_POINTED_GRAPHIC_MODEL);
+    }
+
     return results;
   }
 
@@ -882,38 +1116,112 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     );
   }
 
-  function setGraphicField(graphicModel, field, value) {
-    if (!graphicModel || !field) return false;
-
-    let changed = false;
-    try {
-      if (typeof graphicModel.get === 'function') {
-        const current = graphicModel.get(field);
-        if (String(current ?? '') !== String(value ?? '')) {
-          if (typeof graphicModel.set === 'function') {
-            graphicModel.set(field, value);
-            changed = true;
+  // BEGIN GENERATED: roll20/tokens.ts
+  "use strict";
+  function roll20SelectionEntries(engine) {
+      try {
+          const canvas = engine?.canvas;
+          if (typeof canvas?.getActiveObjects === 'function') {
+              const entries = canvas.getActiveObjects();
+              return Array.isArray(entries) ? entries : [];
           }
-        }
-      } else if (Object.prototype.hasOwnProperty.call(graphicModel, field)) {
-        if (String(graphicModel[field] ?? '') !== String(value ?? '')) {
-          graphicModel[field] = value;
-          changed = true;
-        }
-      } else if (graphicModel.attributes && typeof graphicModel.attributes === 'object') {
-        if (String(graphicModel.attributes[field] ?? '') !== String(value ?? '')) {
-          graphicModel.attributes[field] = value;
-          changed = true;
-        }
+          const raw = typeof canvas?.getActiveObject === 'function'
+              ? canvas.getActiveObject()
+              : typeof engine?.selected === 'function' ? engine.selected() : engine?.selected;
+          if (raw == null)
+              return [];
+          if (Array.isArray(raw))
+              return raw;
+          const group = raw;
+          if (typeof group.getObjects === 'function') {
+              const entries = group.getObjects();
+              return Array.isArray(entries) ? entries : [];
+          }
+          if (Array.isArray(group.models))
+              return group.models;
+          if (Array.isArray(group._objects))
+              return group._objects;
+          return [raw];
       }
-    } catch (_error) {}
+      catch {
+          return [];
+      }
+  }
+  function roll20SingleSelection(entries, resolve) {
+      return entries.length === 1 ? resolve(entries[0]) : null;
+  }
+  function roll20WriteBarField(model, field, value) {
+      if (!/^bar[123]_(?:link|value|max)$/.test(field) || typeof model?.get !== 'function' || typeof model.set !== 'function')
+          return false;
+      if (String(model.get(field) ?? '') === value)
+          return false;
+      model.set(field, value);
+      return true;
+  }
+  /** Read canonical numeric bar values; do not turn missing or malformed data into HP. */
+  function roll20ReadBarInteger(model, field) {
+      try {
+          if (!/^bar[123]_(?:value|max)$/.test(field) || typeof model?.get !== 'function')
+              return NaN;
+          const raw = model.get(field);
+          if (typeof raw !== 'number' && (typeof raw !== 'string' || !/^-?\d+$/.test(raw.trim())))
+              return NaN;
+          const value = Number(raw);
+          return Number.isSafeInteger(value) ? value : NaN;
+      }
+      catch {
+          return NaN;
+      }
+  }
+  // END GENERATED: roll20/tokens.ts
 
-    return changed;
+  function resolveConfirmedGraphic(entry) {
+    if (entry == null) return null;
+    const valid = model => Boolean(model && typeof model.get === 'function' && getGraphicModelId(model) && isGraphicLikeCandidate(model));
+    if (typeof entry === 'object') {
+      const candidates = [...new Set([entry.model, entry._model, entry].filter(valid))];
+      if (candidates.length === 1) return candidates[0];
+      if (candidates.length > 1) return null;
+    }
+    const id = typeof entry === 'string' || typeof entry === 'number'
+      ? normalizeReferenceId(entry)
+      : normalizeReferenceId(entry?.tokenId || entry?.id || entry?._id);
+    if (!id) return null;
+    const pages = [];
+    for (const campaign of [window.Campaign, window.d20?.Campaign]) {
+      try {
+        const page = typeof campaign?.activePage === 'function' ? campaign.activePage() : campaign?.activePage;
+        if (page) pages.push(page);
+      } catch (_error) {}
+    }
+    const models = [...new Set(pages.flatMap(getGraphicModelsFromPage))].filter(model => valid(model) && getGraphicModelId(model) === id);
+    return models.length === 1 ? models[0] : null;
+  }
+
+  function getConfirmedMjTokenModel() {
+    if (!isCurrentPlayerGm()) return null;
+    try {
+      return roll20SingleSelection(roll20SelectionEntries(window.d20?.engine), resolveConfirmedGraphic);
+    } catch (error) {
+      pushHudDebugEvent('token:selection-error', { error: String(error) }, { dedupeMs: 1000 });
+      return null;
+    }
+  }
+
+  function setGraphicField(graphicModel, field, value) {
+    if (getConfirmedMjTokenModel() !== graphicModel) return false;
+    try {
+      return roll20WriteBarField(graphicModel, field, String(value));
+    } catch (error) {
+      pushHudDebugEvent('token:write-error', { field, error: String(error) }, { dedupeMs: 0 });
+      return false;
+    }
   }
 
   function syncSelectedTokenAttrLinksForMj(graphicModel, representedChar) {
     if (!isCurrentPlayerGm()) return false;
-    if (!graphicModel || !representedChar) return false;
+    if (!graphicModel || !representedChar || getConfirmedMjTokenModel() !== graphicModel ||
+        getCharacterIdFromGraphicModel(graphicModel) !== getCharacterId(representedChar)) return false;
 
     const isNpc = getCharacterSheetType(representedChar) === 'npc';
     const wrongToRight = isNpc
@@ -940,9 +1248,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (linkedName === 'npc_hp' || linkedName === 'hp') {
         if (!targetHpAttr) return;
         const targetId = normalizeReferenceId(targetHpAttr.id || targetHpAttr.get('_id'));
-        if (targetId && targetId !== linkRaw) {
-          changed = setGraphicField(graphicModel, linkField, targetId) || changed;
-        }
+        if (!targetId || targetId === linkRaw) return;
+        if (!setGraphicField(graphicModel, linkField, targetId)) return;
+        changed = true;
         const current = String(targetHpAttr.get('current') || '').trim();
         const max = String(targetHpAttr.get('max') || '').trim();
         if (current) changed = setGraphicField(graphicModel, valueField, current) || changed;
@@ -952,9 +1260,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (linkedName === 'npc_ac' || linkedName === 'ac') {
         if (!targetAcAttr) return;
         const targetId = normalizeReferenceId(targetAcAttr.id || targetAcAttr.get('_id'));
-        if (targetId && targetId !== linkRaw) {
-          changed = setGraphicField(graphicModel, linkField, targetId) || changed;
-        }
+        if (!targetId || targetId === linkRaw) return;
+        if (!setGraphicField(graphicModel, linkField, targetId)) return;
+        changed = true;
         const current = String(targetAcAttr.get('current') || '').trim();
         if (current) changed = setGraphicField(graphicModel, valueField, current) || changed;
       }
@@ -964,10 +1272,12 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     if (changed) {
       try {
-        if (typeof graphicModel.save === 'function') {
+        if (getConfirmedMjTokenModel() === graphicModel && typeof graphicModel.save === 'function') {
           graphicModel.save();
         }
-      } catch (_error) {}
+      } catch (error) {
+        pushHudDebugEvent('token:save-error', { error: String(error) }, { dedupeMs: 0 });
+      }
     }
 
     return changed;
@@ -1028,104 +1338,138 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function updateSelectedTokenDebugLabel() {
+    if (HUD_REACT_VIEW) {
+      const token = getConfirmedMjTokenModel();
+      HUD_REACT_VIEW.updateToolbar(root,{tokenLabel:token?getGraphicDisplayName(token):''});
+      return;
+    }
     if (!root) return;
 
     const debugBox = root.querySelector('[data-selected-token-debug]');
     if (!debugBox) return;
 
     const isMjMode = isCurrentPlayerGm();
-    const tokenName = isMjMode ? getSelectedMapTokenName() : '';
-    const editorSnapshot = isMjMode ? getTokenEditorSelectionSnapshot() : null;
-    const uiSnapshot = isMjMode ? (readUiOverlaySelectionSnapshot() || LAST_UI_OVERLAY_SELECTION) : null;
-    const label =
-      tokenName ||
-      (editorSnapshot?.name
-        ? editorSnapshot.name
-        : uiSnapshot?.name
-          ? uiSnapshot.name
-          : '');
+    const confirmedToken = isMjMode ? getConfirmedMjTokenModel() : null;
+    const label = confirmedToken ? getGraphicDisplayName(confirmedToken) : '';
 
     debugBox.textContent = label;
     debugBox.dataset.label = label;
   }
 
   function getCharacterFromSelectedToken() {
-    const chars = getAvailableCharacters();
-    if (!chars.length) return null;
-
-    const byId = new Map();
-    chars.forEach((char) => {
-      const id = getCharacterId(char);
-      if (id) byId.set(id, char);
-    });
-
-    const selectedGraphics = getSelectedGraphicModels();
-    for (const graphic of selectedGraphics) {
-      const representedId = getCharacterIdFromGraphicModel(graphic);
-      if (!representedId) continue;
-      const found = byId.get(representedId);
-      if (found) return found;
-    }
-
-    const editorSnapshot = getTokenEditorSelectionSnapshot();
-    const snapshotRepresents = String(editorSnapshot?.represents || '').trim();
-    if (snapshotRepresents) {
-      const found = byId.get(snapshotRepresents);
-      if (found) return found;
-    }
-
-    const uiSnapshot = readUiOverlaySelectionSnapshot() || LAST_UI_OVERLAY_SELECTION;
-    if (uiSnapshot?.name) {
-      const fromUiName = findGraphicModelByName(uiSnapshot.name);
-      const fromUiRepId = getCharacterIdFromGraphicModel(fromUiName);
-      if (fromUiRepId) {
-        const found = byId.get(fromUiRepId);
-        if (found) return found;
-      }
-    }
-
-    return null;
+    const token = getConfirmedMjTokenModel();
+    const id = getCharacterIdFromGraphicModel(token);
+    if (!id) return null;
+    const matches = getAvailableCharacters().filter(char => getCharacterId(char) === id);
+    return matches.length === 1 ? matches[0] : null;
   }
 
   function syncHudCharacterFromSelectedToken() {
     if (!isCurrentPlayerGm()) return false;
-
-    const representedChar = getCharacterFromSelectedToken();
-    if (!representedChar) return false;
-
-    const representedId = getCharacterId(representedChar);
-    if (!representedId) return false;
-
-    const selectedGraphics = getSelectedGraphicModels();
-    selectedGraphics.forEach((graphic) => {
-      if (getCharacterIdFromGraphicModel(graphic) !== representedId) return;
-      syncSelectedTokenAttrLinksForMj(graphic, representedChar);
+    const token = getConfirmedMjTokenModel();
+    const char = getCharacterFromSelectedToken();
+    if (token && char) syncSelectedTokenAttrLinksForMj(token, char);
+    const changed = LAST_SYNCED_MJ_TOKEN !== token || LAST_SYNCED_MJ_CHARACTER !== char;
+    LAST_SYNCED_MJ_TOKEN = token;
+    LAST_SYNCED_MJ_CHARACTER = char;
+    setLockedCharacter(char);
+    if (!changed) return false;
+    invalidateRepeatingSectionCache();
+    refreshHudAfterCharacterSwitch();
+    prefetchCharacterAttributes(char, () => {
+      if (getSelectedChar() === char && getConfirmedMjTokenModel() === token) refreshHudForCurrentCharacter(false);
     });
+    return true;
+  }
 
-    const currentId = getCharacterId(getSelectedChar());
-    if (representedId === currentId) return false;
+  function clearMjTokenSyncBurst() {
+    MJ_TOKEN_SYNC_BURST_TIMERS.forEach((timerId) => {
+      try {
+        hudCancelTimer(timerId);
+      } catch (_error) {}
+    });
+    MJ_TOKEN_SYNC_BURST_TIMERS = [];
+  }
 
-    return selectHudCharacterById(representedId);
+  function scheduleMjTokenSyncBurst(reason = 'Selection token') {
+    if (!isCurrentPlayerGm()) return;
+
+    const now = Date.now();
+    if (MJ_TOKEN_SYNC_BURST_TIMERS.length && now - MJ_TOKEN_SYNC_BURST_LAST_AT < MJ_TOKEN_SYNC_BURST_DEDUPE_MS) {
+      setHudSyncStatus('sync', reason);
+      pushHudDebugEvent('token-burst:dedupe', { reason, pending: MJ_TOKEN_SYNC_BURST_TIMERS.length }, { dedupeMs: 1000 });
+      return;
+    }
+
+    MJ_TOKEN_SYNC_BURST_LAST_AT = now;
+    clearMjTokenSyncBurst();
+    setHudSyncStatus('sync', reason);
+    pushHudDebugEvent('token-burst:start', { reason, delays: MJ_TOKEN_SYNC_FAST_DELAYS_MS });
+
+    MJ_TOKEN_SYNC_FAST_DELAYS_MS.forEach((delay, index) => {
+      const timerId = hudLater(() => {
+        MJ_TOKEN_SYNC_BURST_TIMERS = MJ_TOKEN_SYNC_BURST_TIMERS.filter((id) => id !== timerId);
+        // Les premiers passages retentent davantage car Roll20 met parfois la vraie selection a jour apres le mouseup.
+        const retries = index <= 2 ? 3 : 1;
+        scheduleMjTokenSync(0, retries);
+      }, delay);
+      MJ_TOKEN_SYNC_BURST_TIMERS.push(timerId);
+    });
   }
 
   function scheduleMjTokenSync(delayMs = 0, retryCount = 0) {
     if (!isCurrentPlayerGm()) return;
 
+    setHudSyncStatus('sync', 'Synchronisation token');
+
     const delay = Math.max(0, parseIntSafe(delayMs, 0));
     const retries = Math.max(0, parseIntSafe(retryCount, 0));
     if (MJ_TOKEN_SYNC_TIMER) {
-      clearTimeout(MJ_TOKEN_SYNC_TIMER);
+      hudCancelTimer(MJ_TOKEN_SYNC_TIMER);
       MJ_TOKEN_SYNC_TIMER = null;
     }
 
-    MJ_TOKEN_SYNC_TIMER = setTimeout(() => {
+    MJ_TOKEN_SYNC_TIMER = hudLater(() => {
       MJ_TOKEN_SYNC_TIMER = null;
       updateSelectedTokenDebugLabel();
+
+      const representedBeforeSwitch = getCharacterFromSelectedToken();
+      const representedIdBeforeSwitch = getCharacterId(representedBeforeSwitch);
+      const currentIdBeforeSwitch = getCharacterId(getSelectedChar());
       const switched = syncHudCharacterFromSelectedToken();
       const tokenName = getSelectedMapTokenName();
+      const activeChar = getSelectedChar();
+      const sameCharacterStillNeedsRefresh =
+        !switched &&
+        Boolean(representedIdBeforeSwitch) &&
+        representedIdBeforeSwitch === currentIdBeforeSwitch;
+
+      pushHudDebugEvent('token-sync:resolved', {
+        tokenName,
+        representedId: representedIdBeforeSwitch,
+        previousCharacterId: currentIdBeforeSwitch,
+        activeCharacterId: getCharacterId(activeChar),
+        switched,
+        sameCharacterStillNeedsRefresh,
+        retries,
+      }, { dedupeMs: 250 });
+
+      if (switched || sameCharacterStillNeedsRefresh) {
+        invalidateRepeatingSectionCache();
+        prefetchCharacterAttributes(activeChar, () => {
+          invalidateRepeatingSectionCache();
+          renderHpState();
+          syncGlobalMasterFlags();
+          recomputeGlobalModifierDerivedAttrs();
+          refreshOpenPopupContent();
+          updateHudSyncIndicator();
+        });
+      } else {
+        updateHudSyncIndicator();
+      }
 
       if (!switched && currentSection === 'characters' && currentPopup) {
-        currentPopup.innerHTML = buildCharacterPickerContent();
+        refreshOpenPopupContent('characters', { force: true });
       }
 
       if (!switched && !tokenName && retries > 0) {
@@ -1180,12 +1524,18 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     let boundAny = false;
     eventNames.forEach((eventName) => {
       try {
-        canvas.on(eventName, (payload) => {
+        const handler = (payload) => {
+          if (HUD_DISPOSED || window.d20?.engine?.canvas !== canvas) return;
           rememberTokenSelectionSnapshot(payload);
           updatePointedFromPayload(eventName, payload);
+          if (eventName.indexOf('selection:') === 0 || eventName === 'object:selected') {
+            invalidateRepeatingSectionCache();
+          }
           // Roll20 updates active selection asynchronously on some canvas events.
-          scheduleMjTokenSync(40, 4);
-        });
+          scheduleMjTokenSyncBurst('Synchronisation token');
+        };
+        canvas.on(eventName, handler);
+        HUD_CLEANUPS.push(() => { if (typeof canvas.off === 'function') canvas.off(eventName, handler); });
         boundAny = true;
       } catch (_error) {}
     });
@@ -1208,6 +1558,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (original.__tmHudWrapped) return true;
 
       const wrapped = function (...args) {
+        if (HUD_DISPOSED) return original.apply(this, args);
         try {
           args.forEach((arg) => rememberTokenSelectionSnapshot(arg));
           rememberTokenSelectionSnapshot(this);
@@ -1232,7 +1583,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         return false;
       }
 
-      return owner[methodName] === wrapped;
+      if (owner[methodName] !== wrapped) return false;
+      HUD_CLEANUPS.push(() => { if (owner[methodName] === wrapped) owner[methodName] = original; });
+      return true;
     };
 
     const wrapMethod = (methodName, afterCall) => {
@@ -1244,7 +1597,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     };
 
     const clearSnapshotIfNoSelection = () => {
-      setTimeout(() => {
+      hudLater(() => {
         const selectedModels = getSelectedGraphicModels();
         if (selectedModels.length) return;
         const snapshot = getTokenEditorSelectionSnapshot();
@@ -1258,21 +1611,21 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     hookedAny = wrapMethod('do_showRadialMenu', () => {
       rememberTokenSelectionSnapshot(tokenEditor);
-      scheduleMjTokenSync(40, 4);
+      scheduleMjTokenSyncBurst('Synchronisation token');
     }) || hookedAny;
 
     hookedAny = wrapMethod('showRadialMenu', () => {
       rememberTokenSelectionSnapshot(tokenEditor);
-      scheduleMjTokenSync(40, 4);
+      scheduleMjTokenSyncBurst('Synchronisation token');
     }) || hookedAny;
 
     hookedAny = wrapMethod('do_hideRadialMenu', () => {
-      scheduleMjTokenSync(40, 2);
+      scheduleMjTokenSyncBurst('Synchronisation token');
       clearSnapshotIfNoSelection();
     }) || hookedAny;
 
     hookedAny = wrapMethod('hideRadialMenu', () => {
-      scheduleMjTokenSync(40, 2);
+      scheduleMjTokenSyncBurst('Synchronisation token');
       clearSnapshotIfNoSelection();
     }) || hookedAny;
 
@@ -1281,9 +1634,55 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
   }
 
+  function bindMjFastDomSelectionSync() {
+    if (MJ_FAST_DOM_SELECTION_SYNC_BOUND) return;
+
+    const handler = (event) => {
+      if (!isCurrentPlayerGm()) return;
+      if (root && event?.target && root.contains(event.target)) return;
+
+      // Capture en phase haute : Roll20 peut stopper la propagation avant window.mouseup.
+      // On lance une rafale courte afin de lire la selection une fois que Roll20 a fini ses updates asynchrones.
+      scheduleMjTokenSyncBurst('Synchronisation token');
+    };
+
+    ['pointerup', 'mouseup', 'click'].forEach((eventName) => {
+      try {
+        listenHud(document, eventName, handler, true);
+        listenHud(window, eventName, handler, true);
+      } catch (_error) {}
+    });
+
+    MJ_FAST_DOM_SELECTION_SYNC_BOUND = true;
+  }
+
   function getCharacterAttrCount(char) {
     const models = char?.attribs?.models;
     return Array.isArray(models) ? models.length : 0;
+  }
+
+  function queuePrefetchCallback(charId, callback) {
+    const id = String(charId || '').trim();
+    if (!id || typeof callback !== 'function') return;
+    const callbacks = PREFETCH_CALLBACKS_BY_CHAR_ID.get(id) || [];
+    callbacks.push(callback);
+    PREFETCH_CALLBACKS_BY_CHAR_ID.set(id, callbacks);
+  }
+
+  function flushPrefetchCallbacks(char) {
+    const id = getCharacterId(char);
+    if (!id) return;
+
+    const callbacks = PREFETCH_CALLBACKS_BY_CHAR_ID.get(id) || [];
+    PREFETCH_CALLBACKS_BY_CHAR_ID.delete(id);
+    if (callbacks.length) {
+      pushHudDebugEvent('prefetch:callbacks', { characterId: id, callbacks: callbacks.length }, { dedupeMs: 0 });
+    }
+    callbacks.forEach((callback) => {
+      try {
+        callback();
+      } catch (_error) {}
+    });
   }
 
   function markCharacterPrefetched(char) {
@@ -1296,38 +1695,54 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function prefetchCharacterAttributes(char, onLoaded = null) {
+    if (HUD_DISPOSED) return;
     const id = getCharacterId(char);
     if (!id) return;
 
     if (getCharacterAttrCount(char) > 0 || PREFETCHED_CHAR_IDS.has(id)) {
       markCharacterPrefetched(char);
       if (typeof onLoaded === 'function') onLoaded();
+      flushPrefetchCallbacks(char);
       return;
     }
 
-    if (PREFETCH_PENDING_CHAR_IDS.has(id)) return;
+    if (PREFETCH_PENDING_CHAR_IDS.has(id)) {
+      queuePrefetchCallback(id, onLoaded);
+      return;
+    }
 
     const collection = char?.attribs;
     const fetchFn = collection?.fetch;
     if (typeof fetchFn !== 'function') {
       if (typeof onLoaded === 'function') onLoaded();
+      flushPrefetchCallbacks(char);
       return;
     }
 
+    queuePrefetchCallback(id, onLoaded);
     PREFETCH_PENDING_CHAR_IDS.add(id);
+    setHudSyncStatus('sync', 'Chargement de la fiche');
 
     try {
       fetchFn.call(collection, {
         success: () => {
+          if (HUD_DISPOSED) return;
           markCharacterPrefetched(char);
-          if (typeof onLoaded === 'function') onLoaded();
+          invalidateRepeatingSectionCache();
+          updateHudSyncIndicator();
+          flushPrefetchCallbacks(char);
         },
         error: () => {
+          if (HUD_DISPOSED) return;
           PREFETCH_PENDING_CHAR_IDS.delete(id);
+          PREFETCH_CALLBACKS_BY_CHAR_ID.delete(id);
+          updateHudSyncIndicator();
         },
       });
     } catch (_error) {
       PREFETCH_PENDING_CHAR_IDS.delete(id);
+      PREFETCH_CALLBACKS_BY_CHAR_ID.delete(id);
+      updateHudSyncIndicator();
     }
   }
 
@@ -1336,7 +1751,297 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     chars.forEach((char) => prefetchCharacterAttributes(char));
   }
 
+  function setHudSyncStatus(status, reason = '') {
+    const normalized = status === 'ok' || status === 'warn' ? status : 'sync';
+    HUD_SYNC_STATUS = normalized;
+    HUD_SYNC_REASON = String(reason || '').trim();
+    pushHudDebugEvent('sync-status', { status: HUD_SYNC_STATUS, reason: HUD_SYNC_REASON }, { dedupeMs: 1200 });
+    if (HUD_REACT_VIEW) {
+      HUD_REACT_VIEW.updateToolbar(root, { syncStatus: HUD_SYNC_STATUS, syncReason: HUD_SYNC_REASON });
+      return;
+    }
+
+    if (!root) return;
+    const indicator = root.querySelector('[data-sync-indicator]');
+    if (!indicator) return;
+
+    indicator.classList.remove('tm-sync-ok', 'tm-sync-sync', 'tm-sync-warn');
+    indicator.classList.add(`tm-sync-${HUD_SYNC_STATUS}`);
+    indicator.dataset.syncStatus = HUD_SYNC_STATUS;
+
+    const statusLabel =
+      HUD_SYNC_STATUS === 'ok'
+        ? 'HUD OK'
+        : HUD_SYNC_STATUS === 'warn'
+          ? 'HUD WARN'
+          : 'HUD SYNC';
+    const tooltip = HUD_SYNC_REASON ? `${statusLabel} : ${HUD_SYNC_REASON}` : statusLabel;
+    indicator.dataset.label = tooltip;
+    indicator.setAttribute('aria-label', tooltip);
+  }
+
+  function countSpellRowsForSync(char) {
+    if (!char) return 0;
+    return getSpellSections(char).reduce((total, section) => {
+      const rows = getRepeatingSectionRows(char, section);
+      const count = rows.filter((row) => pickRowFieldValue(row.fields, ['spellname', 'name'])).length;
+      return total + count;
+    }, 0);
+  }
+
+  function getInventoryWeightSyncState(char) {
+    const rows = getRepeatingSectionRows(char, 'repeating_inventory');
+    const itemRows = rows.filter((row) => {
+      const name = pickRowFieldValue(row.fields, ['itemname', 'name', 'item', 'item_name']);
+      if (!name) return false;
+      return !/^\s*\[CAT\]\s*(.+)\s*$/i.test(name);
+    });
+
+    // Roll20's weighttotal follows the inventory checkbox state: only checked/carried rows count.
+    // The full inventory total is kept for diagnostics only.
+    const computed = formatEquipmentWeightTotal(computeEquippedInventoryWeightTotal(char));
+    const total = formatEquipmentWeightTotal(computeInventoryWeightTotal(char));
+    const sheetRaw = getAttrCurrentValue(char, 'weighttotal');
+    const computedNumber = parseEquipmentNumber(computed, NaN);
+    const sheetNumber = parseEquipmentNumber(sheetRaw, NaN);
+    const hasComparableWeight = Number.isFinite(computedNumber) && Number.isFinite(sheetNumber);
+    const ok = !sheetRaw || !hasComparableWeight || Math.abs(computedNumber - sheetNumber) <= 0.01;
+
+    return {
+      rows: itemRows.length,
+      computed,
+      total,
+      equipped: computed,
+      sheet: sheetRaw,
+      ok,
+      mismatch: hasComparableWeight ? Math.abs(computedNumber - sheetNumber) > 0.01 : false,
+    };
+  }
+
+  function updateHudSyncIndicator() {
+    const char = getSelectedChar();
+    if (!char) {
+      setHudSyncStatus('warn', 'Aucune fiche active');
+      return;
+    }
+
+    const charId = getCharacterId(char);
+    const attrCount = getCharacterAttrCount(char);
+    if (charId && PREFETCH_PENDING_CHAR_IDS.has(charId)) {
+      setHudSyncStatus('sync', 'Chargement de la fiche');
+      return;
+    }
+    if (attrCount <= 0) {
+      setHudSyncStatus('sync', 'Attributs non charges');
+      return;
+    }
+
+    if (isCurrentPlayerGm()) {
+      const tokenName = getSelectedMapTokenName();
+      const representedChar = getCharacterFromSelectedToken();
+      const representedId = getCharacterId(representedChar);
+
+      if (MJ_TOKEN_SYNC_TIMER) {
+        setHudSyncStatus('sync', 'Synchronisation token');
+        return;
+      }
+      if (!tokenName && !representedId) {
+        setHudSyncStatus('warn', 'Aucun token selectionne');
+        return;
+      }
+      if (!representedId) {
+        setHudSyncStatus('warn', 'Token sans fiche representee');
+        return;
+      }
+      if (representedId !== charId) {
+        setHudSyncStatus('sync', 'Alignement fiche token');
+        return;
+      }
+    }
+
+    if (EQUIPMENT_SYNC_QUEUE.size()) {
+      setHudSyncStatus('sync', 'Synchronisation equipement');
+      return;
+    }
+
+    const weight = getInventoryWeightSyncState(char);
+    const weightInfo = weight.sheet
+      ? ` ; poids fiche ${weight.sheet} / HUD ${weight.computed}`
+      : ` ; poids HUD ${weight.computed}`;
+    const equippedInfo = weight.total && weight.total !== weight.computed
+      ? ` ; total inventaire ${weight.total}`
+      : '';
+
+    const attacks = getCombatActions().length;
+    const spells = countSpellRowsForSync(char);
+    setHudSyncStatus(
+      'ok',
+      `${getCharacterDisplayName(char)} ; attrs ${attrCount} ; attaques ${attacks} ; sorts ${spells} ; equipement ${weight.rows}${weightInfo}${equippedInfo}`
+    );
+  }
+
+
+  function buildHudDebugSnapshot() {
+    const char = getSelectedChar();
+    const graphics = getSelectedGraphicModels();
+    const graphic = graphics[0] || null;
+    const representedChar = getCharacterFromSelectedToken();
+    const weight = char ? getInventoryWeightSyncState(char) : { rows: 0, computed: '', sheet: '', ok: false };
+
+    return {
+      version: '8.21',
+      status: HUD_SYNC_STATUS,
+      reason: HUD_SYNC_REASON,
+      mode: isCurrentPlayerGm() ? 'MJ' : 'PJ',
+      rollMode: ROLL_MODE,
+      token: {
+        id: getGraphicModelId(graphic),
+        name: getGraphicDisplayName(graphic),
+        represents: getCharacterIdFromGraphicModel(graphic),
+        selectedCount: graphics.length,
+        confirmedId: getGraphicModelId(getConfirmedMjTokenModel()),
+        explicitSelectionCount: roll20SelectionEntries(window.d20?.engine).length,
+        editorSnapshot: getTokenEditorSelectionSnapshot(),
+        uiOverlaySnapshot: LAST_UI_OVERLAY_SELECTION,
+      },
+      character: char
+        ? {
+            id: getCharacterId(char),
+            name: getCharacterDisplayName(char),
+            sheetType: getCharacterSheetType(char),
+            attrCount: getCharacterAttrCount(char),
+            representedBySelectedToken: getCharacterId(representedChar),
+          }
+        : null,
+      combat: {
+        attacks: char ? getCombatActions().length : 0,
+      },
+      spells: {
+        spells: char ? countSpellRowsForSync(char) : 0,
+      },
+      equipment: {
+        rows: weight.rows,
+        computedWeight: weight.computed,
+        equippedWeight: weight.equipped,
+        sheetWeight: weight.sheet,
+        ok: weight.ok,
+        mismatch: weight.mismatch,
+      },
+      popup: {
+        section: currentSection,
+        open: Boolean(currentPopup),
+      },
+      cache: {
+        repeatingSections: REPEATING_SECTION_CACHE.size,
+        revision: REPEATING_SECTION_CACHE_REV,
+        pendingPrefetch: PREFETCH_PENDING_CHAR_IDS.size,
+        queuedPrefetchCallbacks: PREFETCH_CALLBACKS_BY_CHAR_ID.size,
+        mjBurstTimers: MJ_TOKEN_SYNC_BURST_TIMERS.length,
+        equipmentSyncJobs: EQUIPMENT_SYNC_QUEUE.size(),
+        equipmentPendingStates: EQUIPMENT_PENDING_STATES.size,
+        fastDomSelectionSyncBound: MJ_FAST_DOM_SELECTION_SYNC_BOUND,
+        sheetDocumentCache: SHEET_DOCUMENT_CACHE.length,
+        sheetDocumentCacheAgeMs: SHEET_DOCUMENT_CACHE_AT ? Date.now() - SHEET_DOCUMENT_CACHE_AT : null,
+        debugHistory: HUD_DEBUG_HISTORY.length,
+      },
+      recentEvents: getHudDebugHistory(12),
+    };
+  }
+
+  function hardRefreshHud(reason = 'Hard refresh manuel') {
+    pushHudDebugEvent('hard-refresh:start', { reason }, { dedupeMs: 0 });
+
+    clearMjTokenSyncBurst();
+    if (MJ_TOKEN_SYNC_TIMER) {
+      hudCancelTimer(MJ_TOKEN_SYNC_TIMER);
+      MJ_TOKEN_SYNC_TIMER = null;
+    }
+    clearEquipmentSync();
+    invalidateRepeatingSectionCache();
+    invalidateSheetDocumentCache();
+    setHudSyncStatus('sync', reason);
+
+    bindMjCanvasSelectionSync();
+    bindTokenEditorSelectionSync();
+    bindMjFastDomSelectionSync();
+
+    if (isCurrentPlayerGm()) {
+      const switched = syncHudCharacterFromSelectedToken();
+      prefetchAvailableCharacterAttributes();
+      scheduleMjTokenSyncBurst('Hard refresh token');
+      pushHudDebugEvent('hard-refresh:mj-token', { switched }, { dedupeMs: 0 });
+    }
+
+    const char = getSelectedChar();
+    prefetchCharacterAttributes(char, () => {
+      invalidateRepeatingSectionCache();
+      renderHpState();
+      syncGlobalMasterFlags();
+      recomputeGlobalModifierDerivedAttrs();
+      refreshOpenPopupContent();
+      updateCharacterSwitchButton();
+      updateHudSyncIndicator();
+      pushHudDebugEvent('hard-refresh:done', { characterId: getCharacterId(getSelectedChar()), section: currentSection }, { dedupeMs: 0 });
+    });
+
+    renderHpState();
+    syncGlobalMasterFlags();
+    recomputeGlobalModifierDerivedAttrs();
+    refreshOpenPopupContent();
+    updateCharacterSwitchButton();
+    updateHudSyncIndicator();
+
+    return buildHudDebugSnapshot();
+  }
+
+  function installHudDebugApi() {
+    window.__ROLL20_HUD_DEBUG__ = {
+      version: '8.21',
+      snapshot: buildHudDebugSnapshot,
+      refresh: () => {
+        refreshHudForCurrentCharacter(false);
+        return buildHudDebugSnapshot();
+      },
+      syncToken: () => {
+        scheduleMjTokenSync(0, 4);
+        return buildHudDebugSnapshot();
+      },
+      syncTokenBurst: () => {
+        scheduleMjTokenSyncBurst('Debug token burst');
+        return buildHudDebugSnapshot();
+      },
+      clearCache: () => {
+        invalidateRepeatingSectionCache();
+        invalidateSheetDocumentCache();
+        pushHudDebugEvent('cache:clear', {}, { dedupeMs: 0 });
+        return buildHudDebugSnapshot();
+      },
+      history: (limit = 80) => getHudDebugHistory(limit),
+      clearHistory: () => {
+        HUD_DEBUG_HISTORY.length = 0;
+        pushHudDebugEvent('debug-history:clear', {}, { dedupeMs: 0 });
+        return getHudDebugHistory();
+      },
+      hardRefresh: (reason = 'Hard refresh manuel') => hardRefreshHud(reason),
+      dispose: disposeHud,
+    };
+  }
+
   function updateCharacterSwitchButton() {
+    if (HUD_REACT_VIEW) {
+      const mj=isCurrentPlayerGm();
+      root.classList.toggle('tm-mode-mj',mj);
+      const current=getSelectedChar();
+      const chars=getAvailableCharacters();
+      const name=getCharacterDisplayName(current);
+      const type=getCharacterSheetTypeUi(current);
+      const characterLabel=chars.length>1 ? `Fiche active : ${name} [${type.label}] (${chars.length} fiches, clic pour choisir)` : `Fiche active : ${name} [${type.label}]`;
+      const token=getConfirmedMjTokenModel();
+      HUD_REACT_VIEW.updateToolbar(root,{mj,characterLabel,tokenLabel:token?getGraphicDisplayName(token):'',modsLabel:mj?'Traits et actions legendaires du token':'Modificateurs Globaux'});
+      updateHudSyncIndicator();
+      if (mj && currentPopup && ['characters','currency','skill','resource','equipment'].includes(currentSection)) closePopup();
+      return;
+    }
     if (!root) return;
     const isMjMode = isCurrentPlayerGm();
     root.classList.toggle('tm-mode-mj', isMjMode);
@@ -1371,11 +2076,18 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     setToggleDisabledState(toggle, isMjMode);
     setToggleDisabledState(currencyToggle, isMjMode);
     setToggleDisabledState(skillToggle, isMjMode);
-    setToggleDisabledState(modsToggle, isMjMode);
+
+    if (modsToggle) {
+      const modsLabel = isMjMode ? 'Traits et actions legendaires du token' : 'Modificateurs Globaux';
+      modsToggle.dataset.label = modsLabel;
+      modsToggle.setAttribute('aria-label', modsLabel);
+    }
 
     root.querySelectorAll('#tm-stats-grid .mode-btn[data-roll-mode]').forEach((btn) => {
       setButtonDisabledState(btn, isMjMode);
     });
+
+    updateHudSyncIndicator();
 
     if (!toggle) return;
 
@@ -1391,9 +2103,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         currentSection === 'characters' ||
         currentSection === 'currency' ||
         currentSection === 'skill' ||
-        currentSection === 'mods' ||
         currentSection === 'resource' ||
-        currentSection === 'traits' ||
         currentSection === 'equipment'
       )
     ) {
@@ -1434,6 +2144,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       syncRollModeFromSheet();
     }
 
+    updateHudSyncIndicator();
+
     if (!currentSection || !currentPopup || !root) return;
     const sec = currentSection;
     const anchor = root.querySelector(`.toggle[data-sec="${sec}"]`);
@@ -1448,7 +2160,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function switchHudCharacter(step = 1) {
     const chars = getAvailableCharacters();
     if (!chars.length) {
-      LOCKED_CHAR = null;
+      setLockedCharacter(null);
       updateCharacterSwitchButton();
       return;
     }
@@ -1459,7 +2171,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const baseIndex = currentIndex >= 0 ? currentIndex : 0;
     const nextIndex = ((baseIndex + step) % chars.length + chars.length) % chars.length;
 
-    LOCKED_CHAR = chars[nextIndex];
+    setLockedCharacter(chars[nextIndex]);
     refreshHudAfterCharacterSwitch();
     const selected = LOCKED_CHAR;
     prefetchCharacterAttributes(selected, () => {
@@ -1478,11 +2190,13 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const found = chars.find((char) => getCharacterId(char) === wantedId);
     if (!found) return false;
 
-    LOCKED_CHAR = found;
+    setLockedCharacter(found);
+    invalidateRepeatingSectionCache();
     refreshHudAfterCharacterSwitch();
     const selected = LOCKED_CHAR;
     prefetchCharacterAttributes(selected, () => {
       if (getCharacterId(getSelectedChar()) !== getCharacterId(selected)) return;
+      invalidateRepeatingSectionCache();
       refreshHudForCurrentCharacter(false);
     });
     return true;
@@ -1498,11 +2212,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const queryToken = normalizeSheetTypeToken(queryRaw);
 
     if (!chars.length) {
-      return `
-        <div class="tm-hud-wrap tm-char-picker-wrap">
-          <div class="tm-detail-empty">Aucune fiche disponible.</div>
-        </div>
-      `;
+      return hudPanelHtml(
+        'Fiches',
+        '<div class="tm-detail-empty">Aucune fiche disponible.</div>',
+        'tm-char-picker-wrap'
+      );
     }
 
     const filteredChars = queryToken
@@ -1518,7 +2232,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
             const isActive = id === activeId;
             const activeBadge = isActive ? '<span class="tm-char-item-badge">ACTIF</span>' : '';
             return `
-              <button class="tm-list-item tm-char-item ${isActive ? 'is-active' : ''}"
+              <button type="button" class="tm-list-item tm-char-item ${isActive ? 'is-active' : ''}"
                       data-char-select="${escapeHtml(id)}"
                       data-label="Choisir la fiche ${escapeHtml(name)}">
                 <span class="tm-char-item-namewrap">
@@ -1535,14 +2249,15 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     const clearButton = queryRaw
       ? `
-        <button class="tm-char-search-clear" data-char-filter-clear="1" data-label="Effacer la recherche">
+        <button type="button" class="tm-char-search-clear" data-char-filter-clear="1" data-label="Effacer la recherche">
           ✕
         </button>
       `
       : '';
 
-    return `
-      <div class="tm-hud-wrap tm-char-picker-wrap">
+    return hudPanelHtml(
+      'Fiches',
+      `
         <div class="tm-char-active">
           Fiche active :
           <span class="tm-char-active-name">${escapeHtml(activeName)}</span>
@@ -1562,8 +2277,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         </div>
         <div class="tm-char-search-meta">${filteredChars.length}/${chars.length} fiches</div>
         <div class="tm-char-list">${list}</div>
-      </div>
-    `;
+      `,
+      'tm-char-picker-wrap'
+    );
   }
 
 /* ================= COMMAND ================= */
@@ -1657,6 +2373,22 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  function hudPanelHtml(label, content, className = '') {
+    const safeLabel = escapeHtml(label || 'Panneau HUD');
+    const extraClass = String(className || '').trim();
+    const classes = `tm-hud-wrap${extraClass ? ` ${extraClass}` : ''}`;
+    return `<section class="${classes}" aria-label="${safeLabel}">${content}</section>`;
+  }
+
+  function hudSplitPanelHtml(label, leftContent, rightContent, className = '') {
+    const extraClass = String(className || '').trim();
+    return hudPanelHtml(
+      label,
+      `<div class="tm-hud-split-left">${leftContent}</div><div class="tm-hud-split-right">${rightContent}</div>`,
+      `tm-hud-wrap-split${extraClass ? ` ${extraClass}` : ''}`
+    );
   }
 
   function compactText(value) {
@@ -1806,16 +2538,17 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
   function button(cmd) {
     const label = LABELS[cmd];
+    const safeLabel = escapeHtml(label);
 
     if (cmd === 'dv' || cmd === 'death' || cmd === 'rest_long' || cmd === 'rest_short') {
       let className = 'tm-core-btn txt';
       if (cmd === 'rest_long') className = 'tm-core-btn txt rest-btn rest-long';
       if (cmd === 'rest_short') className = 'tm-core-btn txt rest-btn rest-short';
-      return `<button data-cmd="${cmd}" data-label="${label}" class="${className}">${label}</button>`;
+      return `<button type="button" data-cmd="${cmd}" data-label="${safeLabel}" aria-label="${safeLabel}" class="${className}">${safeLabel}</button>`;
     }
 
-    return `<button data-cmd="${cmd}" data-label="${label}" class="tm-core-btn">
-      <img src="${icon(cmd)}">
+    return `<button type="button" data-cmd="${cmd}" data-label="${safeLabel}" aria-label="${safeLabel}" class="tm-core-btn">
+      <img src="${icon(cmd)}" alt="" draggable="false">
     </button>`;
   }
 
@@ -1824,13 +2557,18 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const safeAction = escapeHtml(sheetAction);
     const tooltip = escapeHtml(`Arme : ${label}`);
 
-    return `<button class="combat-action" data-sheet-action="${safeAction}" data-label="${tooltip}" title="${safeLabel}">${safeLabel}</button>`;
+    return `<button type="button" class="combat-action" data-sheet-action="${safeAction}" data-label="${tooltip}" aria-label="${safeLabel}" title="${safeLabel}">${safeLabel}</button>`;
   }
 
   function sendCommand(command) {
     const ta = document.querySelector('#textchat-input textarea');
     const send = document.querySelector('#textchat-input button');
-    if (!ta || !send) return;
+    if (!ta || !send) {
+      pushHudDebugEvent('roll:failed', { reason: 'chat input missing' }, { dedupeMs: 500 });
+      return;
+    }
+
+    pushHudDebugEvent('roll:send', { command: String(command || '').slice(0, 240) }, { dedupeMs: 250 });
 
     // Keep global modifiers consistent right before any HUD-triggered roll.
     syncGlobalMasterFlags();
@@ -1839,8 +2577,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     // On DD5e Legacy, some damage formulas are baked in attack rows and need a native refresh.
     const isAttackAction = /\|repeating_attack_[^|]+_attack}/i.test(command);
     if (isAttackAction && hasAnyActiveGlobalModifierByKey('damage')) {
+      const char = getSelectedChar();
       triggerNativeRecalc('damage');
-      setTimeout(() => {
+      hudLater(() => {
+        if (getSelectedChar() !== char) return;
         ta.value = command;
         ta.dispatchEvent(new Event('input', { bubbles: true }));
         send.click();
@@ -1878,7 +2618,96 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       .replace(/"/g, '\\"');
   }
 
-  function triggerTraitRollFromSheet(rowId, rollAttrName = '', traitName = '') {
+  function triggerRepeatingRowRollFromSheet(section, rowId, rollActionName = '', itemName = '') {
+    const sec = String(section || '').trim();
+    const rid = String(rowId || '').trim();
+    const action = String(rollActionName || '').trim();
+    if (!sec || !rid || !action) return false;
+
+    const char = getSelectedChar();
+    if (!char) return false;
+
+    const escSec = escapeAttrSelectorValue(sec);
+    const escRid = escapeAttrSelectorValue(rid);
+    const rowIndex = getRepeatingSectionRows(char, sec).findIndex((row) => String(row?.rowId || '').trim() === rid);
+    const indexedPrefix = rowIndex >= 0 ? `${sec}_$${rowIndex}` : '';
+
+    const rowRoots = Array.from(
+      queryAllSheetDocuments(
+        `[data-reprowid="${escRid}"], [data-itemid="${escRid}"], .repitem[data-reprowid="${escRid}"], .repitem[data-itemid="${escRid}"]`
+      )
+    );
+    for (const rowEl of rowRoots) {
+      const rollBtn =
+        rowEl.querySelector(`button[name="roll_${escapeAttrSelectorValue(action)}"][type="roll"]`) ||
+        rowEl.querySelector('button[type="roll"]') ||
+        rowEl.querySelector('button[name^="roll_"]') ||
+        rowEl.querySelector('button[name*="roll"]');
+      if (isElementNode(rollBtn)) {
+        if (clickOwnedSheetNode(rollBtn, char)) return true;
+      }
+    }
+
+    const buttonSelectors = [
+      `button[name="roll_${escSec}_${escRid}_${escapeAttrSelectorValue(action)}"]`,
+      indexedPrefix ? `button[name="roll_${escSec}_$${rowIndex}_${escapeAttrSelectorValue(action)}"]` : '',
+      `[data-reprowid="${escRid}"] button[name="roll_${escapeAttrSelectorValue(action)}"][type="roll"]`,
+      `[data-itemid="${escRid}"] button[name="roll_${escapeAttrSelectorValue(action)}"][type="roll"]`,
+      `.repitem[data-reprowid="${escRid}"] button[name="roll_${escapeAttrSelectorValue(action)}"][type="roll"]`,
+      `.repitem[data-itemid="${escRid}"] button[name="roll_${escapeAttrSelectorValue(action)}"][type="roll"]`,
+      `button[name*="${escRid}"][name*="${escapeAttrSelectorValue(action)}"]`,
+    ].filter(Boolean);
+
+    for (const selector of buttonSelectors) {
+      const btn = querySheetDocument(selector);
+      if (!(isElementNode(btn))) continue;
+      if (clickOwnedSheetNode(btn, char)) return true;
+    }
+
+    const actionCandidates = [
+      `${sec}_${rid}_${action}`,
+      indexedPrefix ? `${indexedPrefix}_${action}` : '',
+    ].filter(Boolean);
+
+    const abilityNames = new Set(
+      (char?.abilities?.models || [])
+        .map((model) => String(model?.get?.('name') || '').trim())
+        .filter(Boolean)
+    );
+
+    for (const ability of actionCandidates) {
+      if (!abilityNames.has(ability)) continue;
+      const cmd = buildCustomSheetActionCommand(ability);
+      if (cmd) {
+        sendCommand(cmd);
+        return true;
+      }
+    }
+
+    for (const attrName of actionCandidates) {
+      const model = getCharAttrModel(char, attrName);
+      if (!model) continue;
+      const raw = String(model.get('current') || '').trim();
+      if (!raw) continue;
+      sendCommand(`%{${char.get('name')}|${attrName}}`);
+      return true;
+    }
+
+    // Final Roll20 action fallback. This is the most useful path when the sheet is closed.
+    const fallbackAction = actionCandidates[0];
+    if (fallbackAction) {
+      sendCommand(`%{${char.get('name')}|${fallbackAction}}`);
+      return true;
+    }
+
+    return false;
+  }
+
+  function triggerTraitRollFromSheet(rowId, rollAttrName = '', traitName = '', sectionName = 'repeating_traits', rollActionName = '') {
+    const section = String(sectionName || 'repeating_traits').trim() || 'repeating_traits';
+    if (section !== 'repeating_traits') {
+      return triggerRepeatingRowRollFromSheet(section, rowId, rollActionName, traitName);
+    }
     const rid = String(rowId || '').trim();
     if (!rid) return false;
     const char = getSelectedChar();
@@ -1917,7 +2746,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     ].filter(Boolean);
 
     const rowRoots = Array.from(
-      document.querySelectorAll(
+      queryAllSheetDocuments(
         `[data-reprowid="${esc}"], [data-itemid="${esc}"], .repitem[data-reprowid="${esc}"], .repitem[data-itemid="${esc}"]`
       )
     );
@@ -1927,9 +2756,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         rowEl.querySelector('button[type="roll"]') ||
         rowEl.querySelector('button[name^="roll_"]') ||
         rowEl.querySelector('button[name*="roll"]');
-      if (rollBtn instanceof HTMLElement) {
-        rollBtn.click();
-        return true;
+      if (isElementNode(rollBtn)) {
+        if (clickOwnedSheetNode(rollBtn, char)) return true;
       }
     }
 
@@ -1975,10 +2803,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     ].filter(Boolean);
 
     for (const selector of buttonSelectors) {
-      const btn = document.querySelector(selector);
-      if (!(btn instanceof HTMLElement)) continue;
-      btn.click();
-      return true;
+      const btn = querySheetDocument(selector);
+      if (!(isElementNode(btn))) continue;
+      if (clickOwnedSheetNode(btn, char)) return true;
     }
 
     // Fallback: some sheets render the roll action payload into an input/textarea field.
@@ -1991,8 +2818,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       `[name*="repeating_traits_${esc}"][name*="roll"]`,
     ];
     for (const selector of inputSelectors) {
-      const input = document.querySelector(selector);
-      if (!(input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement)) continue;
+      const input = querySheetDocument(selector);
+      if (!(isFormControlNode(input))) continue;
       const payload = String(input.value || '').trim();
       if (!payload) continue;
       sendCommand(payload);
@@ -2003,14 +2830,14 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const wantedName = normalizeTextToken(traitName);
     if (wantedName) {
       const titleNodes = Array.from(
-        document.querySelectorAll(
+        queryAllSheetDocuments(
           '.repcontainer[data-groupname="repeating_traits"] .trait .display .title,' +
             'fieldset.repeating_traits .trait .display .title,' +
             '.trait .display .title'
         )
       );
       for (const titleNode of titleNodes) {
-        if (!(titleNode instanceof HTMLElement)) continue;
+        if (!(isElementNode(titleNode))) continue;
         const title = normalizeTextToken(titleNode.textContent || '');
         if (!title || title !== wantedName) continue;
         const rootRow =
@@ -2018,14 +2845,13 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
           titleNode.closest('.trait') ||
           titleNode.closest('[data-reprowid]') ||
           titleNode.closest('[data-itemid]');
-        if (!(rootRow instanceof HTMLElement)) continue;
+        if (!(isElementNode(rootRow))) continue;
         const rollBtn =
           rootRow.querySelector('button[name="roll_output"][type="roll"]') ||
           rootRow.querySelector('button[type="roll"]') ||
           rootRow.querySelector('button[name^="roll_"]');
-        if (rollBtn instanceof HTMLElement) {
-          rollBtn.click();
-          return true;
+        if (isElementNode(rollBtn)) {
+          if (clickOwnedSheetNode(rollBtn, char)) return true;
         }
       }
     }
@@ -2081,7 +2907,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 /* ================= ROLL MODE ================= */
 
   function normalizeRollMode(raw) {
-    const value = String(raw || '').toLowerCase().trim();
+    const value = String(raw ?? '').toLowerCase().trim();
     if (!value) return null;
 
     if (value === 'disadvantage' || value === 'dis' || value === '-1') {
@@ -2137,6 +2963,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
   function isToggleSelected(el) {
     if (!el) return false;
+    if (isInputNode(el) && ['radio', 'checkbox'].includes(String(el.type).toLowerCase())) return el.checked;
     if (el.checked) return true;
     if (el.getAttribute('aria-checked') === 'true') return true;
     if (el.classList.contains('active') || el.classList.contains('checked')) return true;
@@ -2146,14 +2973,16 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function detectRollModeFromSheetDom() {
-    const toggles = Array.from(document.querySelectorAll('[name="attr_advantagetoggle"]'));
+    const owner = getCharacterId(getSelectedChar());
+    const toggles = roll20OwnedSheetNodes(getSheetDocuments(), '[name="attr_advantagetoggle"]', owner);
     if (!toggles.length) return null;
+    const modes = new Set();
 
     for (const el of toggles) {
       if (!isToggleSelected(el)) continue;
 
       const classMode = modeFromToggleClass(el);
-      if (classMode) return classMode;
+      if (classMode) { modes.add(classMode); continue; }
 
       const selectedValueMode = normalizeRollMode(
         el.value ||
@@ -2161,10 +2990,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
           el.getAttribute('data-value') ||
           el.getAttribute('data-state')
       );
-      if (selectedValueMode) return selectedValueMode;
+      if (selectedValueMode) modes.add(selectedValueMode);
     }
 
-    return null;
+    // Conflicting controls cannot establish a unique mode; use model fallback.
+    return modes.size === 1 ? [...modes][0] : null;
   }
 
   function detectRollModeFromCharacterAttr() {
@@ -2173,11 +3003,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const advAttr = attrs.find((a) => a.get('name') === 'advantagetoggle');
     const rtypeAttr = attrs.find((a) => a.get('name') === 'rtype');
 
-    const advValue = advAttr ? String(advAttr.get('current') || '') : '';
-    const rtypeValue = rtypeAttr ? String(rtypeAttr.get('current') || '') : '';
+    const advValue = advAttr ? String(advAttr.get('current') ?? '') : '';
+    const rtypeValue = rtypeAttr ? String(rtypeAttr.get('current') ?? '') : '';
 
     if (rtypeValue.includes('@{advantagetoggle}')) {
-      return normalizeRollMode(advValue) || 'normal';
+      return normalizeRollMode(advValue);
     }
 
     return normalizeRollMode(rtypeValue) || normalizeRollMode(advValue);
@@ -2188,6 +3018,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function updateRollModeVisual() {
+    if (HUD_REACT_VIEW) {
+      HUD_REACT_VIEW.updateToolbar(root,{rollMode:ROLL_MODE});
+      return;
+    }
     const buttons = document.querySelectorAll('#tm-stats-grid .mode-btn');
     buttons.forEach((btn) => {
       const active = btn.dataset.rollMode === ROLL_MODE;
@@ -2197,7 +3031,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function setAdvantageMode(mode) {
-    const toggles = Array.from(document.querySelectorAll('[name="attr_advantagetoggle"]'));
+    const char = getSelectedChar();
+    const toggles = Array.from(queryAllSheetDocuments('[name="attr_advantagetoggle"]'));
     if (!toggles.length) return setRollModeByCharacterAttrs(mode);
 
     const className =
@@ -2211,15 +3046,13 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     for (const el of toggles) {
       if (el.classList.contains(className)) {
-        el.click();
-        changed = true;
+        changed = clickOwnedSheetNode(el, char) || changed;
         continue;
       }
 
       const holder = el.closest(`.${className}`);
       if (holder) {
-        holder.click();
-        changed = true;
+        changed = clickOwnedSheetNode(holder, char) || changed;
       }
     }
 
@@ -2234,8 +3067,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       );
 
       if (valueMode === mode) {
-        el.click();
-        changed = true;
+        changed = clickOwnedSheetNode(el, char) || changed;
       }
     }
 
@@ -2243,8 +3075,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     const fallbackIndex = mode === 'advantage' ? 0 : mode === 'normal' ? 1 : 2;
     if (toggles[fallbackIndex]) {
-      toggles[fallbackIndex].click();
-      return true;
+      return clickOwnedSheetNode(toggles[fallbackIndex], char);
     }
 
     return setRollModeByCharacterAttrs(mode);
@@ -2261,11 +3092,12 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (!changedDom) {
         setRollModeByCharacterAttrs(ROLL_MODE);
       }
-      setTimeout(syncRollModeFromSheet, 700);
+      hudLater(syncRollModeFromSheet, 700);
     }
   }
 
   function syncRollModeFromSheet() {
+    if (HUD_DISPOSED || !getSelectedChar()) return;
     const detected = detectRollModeFromSheetDom() || detectRollModeFromCharacterAttr();
     if (!detected) return;
     if (detected !== ROLL_MODE) {
@@ -2276,31 +3108,15 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function getCharAttrModel(char, name) {
-    const models = char?.attribs?.models || [];
-    const exact = models.find((a) => a.get('name') === name);
-    if (exact) return exact;
-
-    const needle = String(name || '').toLowerCase();
-    if (!needle) return null;
-    return models.find((a) => String(a.get('name') || '').toLowerCase() === needle) || null;
+    return roll20FindAttribute(char, name);
   }
 
   function setCharAttrValue(char, name, value) {
-    if (!char) return false;
-
-    const attr = getCharAttrModel(char, name);
-    if (attr) {
-      attr.set('current', value);
-      if (typeof attr.save === 'function') attr.save();
-      return true;
-    }
-
-    if (char.attribs && typeof char.attribs.create === 'function') {
-      char.attribs.create({ name, current: value });
-      return true;
-    }
-
-    return false;
+    // Check access again at the time of writing, including delayed callbacks.
+    if (!char || !getAvailableCharacters().includes(char) || getSelectedChar() !== char) return false;
+    const changed = roll20WriteAttribute(char, name, value);
+    if (changed) invalidateRepeatingSectionCacheForAttrName(char, name);
+    return changed;
   }
 
   function buildAdvantageFormula(mode, currentRaw) {
@@ -2409,66 +3225,48 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function getMjSelectedTokenModel() {
-    if (!isCurrentPlayerGm()) return null;
-    if (typeof getSelectedGraphicModels !== 'function') return null;
-
-    const selected = getSelectedGraphicModels();
-    if (!Array.isArray(selected) || !selected.length) return null;
-
-    const withBar = selected.find((model) => {
-      const current = String(getGraphicField(model, ['bar3_value', 'bar3value']) || '').trim();
-      return Boolean(current);
-    });
-
-    return withBar || selected[0] || null;
+    return getConfirmedMjTokenModel();
   }
 
   function getMjSelectedTokenHpState() {
     const tokenModel = getMjSelectedTokenModel();
     if (!tokenModel) return null;
 
-    const current = parseIntSafe(getGraphicField(tokenModel, ['bar3_value', 'bar3value']), NaN);
+    const current = roll20ReadBarInteger(tokenModel, 'bar3_value');
 
     return {
       tokenModel,
       hasCurrent: Number.isFinite(current),
       current,
+      max: roll20ReadBarInteger(tokenModel, 'bar3_max'),
     };
   }
 
   function adjustSelectedTokenHpCurrent(delta) {
+    if (!isCurrentPlayerGm()) return false;
+    // In MJ mode never fall back to a sheet write for an absent, ambiguous or unreadable token.
     const tokenState = getMjSelectedTokenHpState();
-    if (!tokenState?.tokenModel) return false;
-
-    const current = tokenState.hasCurrent ? tokenState.current : 0;
-    const char = getSelectedChar();
-    const max = char ? getPreferredHpMaxValue(char, getPreferredHpAttrModel(char)) : NaN;
-    let next = Math.max(0, current + delta);
-    if (Number.isFinite(max)) {
-      next = Math.min(next, max);
+    const token = tokenState?.tokenModel;
+    if (!token || !tokenState.hasCurrent || token !== LAST_RENDERED_HP_TOKEN) {
+      setHudSyncStatus('warn', 'Selection token non confirmee ou PV indisponibles');
+      return true;
     }
 
-    let changed = false;
-    if (typeof setGraphicField === 'function') {
-      changed = setGraphicField(tokenState.tokenModel, 'bar3_value', String(next)) || changed;
-    } else {
+    const char = getCharacterFromSelectedToken();
+    const tokenMax = tokenState.max;
+    const max = Number.isFinite(tokenMax) ? tokenMax : char ? getPreferredHpMaxValue(char, getPreferredHpAttrModel(char)) : NaN;
+    let next = Math.max(0, tokenState.current + delta);
+    if (Number.isFinite(max)) next = Math.min(next, Math.max(0, max));
+
+    if (getConfirmedMjTokenModel() !== token) return true;
+    if (setGraphicField(token, 'bar3_value', String(next))) {
       try {
-        if (typeof tokenState.tokenModel.set === 'function') {
-          const before = String(tokenState.tokenModel.get('bar3_value') || '').trim();
-          if (before !== String(next)) {
-            tokenState.tokenModel.set('bar3_value', String(next));
-            changed = true;
-          }
-        }
-      } catch (_error) {}
+        if (getConfirmedMjTokenModel() === token && typeof token.save === 'function') token.save();
+      } catch (error) {
+        pushHudDebugEvent('token:save-error', { error: String(error) }, { dedupeMs: 0 });
+        setHudSyncStatus('warn', 'Echec sauvegarde token');
+      }
     }
-
-    if (changed) {
-      try {
-        if (typeof tokenState.tokenModel.save === 'function') tokenState.tokenModel.save();
-      } catch (_error) {}
-    }
-
     return true;
   }
 
@@ -2484,8 +3282,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const acAttr = char ? getPreferredAcAttrModel(char) : null;
     const hitDiceAttr = char ? getHitDiceAttrModel(char) : null;
 
-    const maxRaw = char ? getPreferredHpMaxValue(char, hpAttr) : null;
-    const currentRaw = tokenHpState?.hasCurrent ? tokenHpState.current : hpAttr ? hpAttr.get('current') : null;
+    const sheetMax = char ? getPreferredHpMaxValue(char, hpAttr) : null;
+    const maxRaw = Number.isFinite(tokenHpState?.max) ? Math.max(0, tokenHpState.max) : sheetMax;
+    const currentRaw = isCurrentPlayerGm() ? (tokenHpState?.hasCurrent ? tokenHpState.current : null) : hpAttr ? hpAttr.get('current') : null;
     const tempRaw = hpTempAttr ? hpTempAttr.get('current') : null;
     const caRaw = acAttr ? acAttr.get('current') : null;
     const dvRaw = hitDiceAttr ? hitDiceAttr.get('current') : null;
@@ -2510,7 +3309,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function enforceCurrentHpCap() {
     const char = getSelectedChar();
     if (!char) return;
-    if (getMjSelectedTokenModel()) return;
+    if (isCurrentPlayerGm()) return;
 
     const hpAttr = getPreferredHpAttrModel(char);
     const maxValue = getPreferredHpMaxValue(char, hpAttr);
@@ -2520,12 +3319,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (!Number.isFinite(currentValue)) return;
     if (currentValue <= maxValue) return;
 
-    if (hpAttr) {
-      hpAttr.set('current', String(maxValue));
-      if (typeof hpAttr.save === 'function') hpAttr.save();
-    } else if (char.attribs && typeof char.attribs.create === 'function') {
-      char.attribs.create({ name: getPreferredHpAttrName(char), current: String(maxValue), max: String(maxValue) });
-    }
+    if (hpAttr) setCharAttrValue(char, String(hpAttr.get('name')), String(maxValue));
   }
 
   function updateVitalCell(type, label, value) {
@@ -2543,6 +3337,12 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function renderHpState() {
     enforceCurrentHpCap();
     const hp = getHpState();
+    LAST_RENDERED_HP_CHAR = getSelectedChar();
+    LAST_RENDERED_HP_TOKEN = getConfirmedMjTokenModel();
+    if (HUD_REACT_VIEW) {
+      HUD_REACT_VIEW.updateToolbar(root, { hp });
+      return;
+    }
     updateVitalCell('max', 'HP Max', hp.max);
     updateVitalCell('current', 'HP Current', hp.current);
     updateVitalCell('temp', 'HP Temp', hp.temp);
@@ -2551,6 +3351,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function adjustHpValue(target, delta) {
+    if (getSelectedChar() !== LAST_RENDERED_HP_CHAR || getConfirmedMjTokenModel() !== LAST_RENDERED_HP_TOKEN) {
+      renderHpState();
+      setHudSyncStatus('warn', 'Cible modifiee : verifier le HUD avant action');
+      return;
+    }
     if (target === 'current' && adjustSelectedTokenHpCurrent(delta)) {
       renderHpState();
       return;
@@ -2589,12 +3394,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       }
     }
 
-    if (attr) {
-      attr.set('current', String(next));
-      if (typeof attr.save === 'function') attr.save();
-    } else if (char.attribs && typeof char.attribs.create === 'function') {
-      char.attribs.create({ name: attrName, current: String(next) });
-    }
+    setCharAttrValue(char, attr ? String(attr.get('name')) : attrName, String(next));
 
     renderHpState();
   }
@@ -3122,6 +3922,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function commitCurrencyInput(input) {
+    if (!currentPopup || !currentPopup.contains(input) || CURRENT_POPUP_CHAR !== getSelectedChar()) return;
     const key = String(input?.dataset?.currencyKey || '').trim();
     if (!key) return;
 
@@ -3144,13 +3945,18 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
 
     if (currentSection === 'currency' && currentPopup) {
-      currentPopup.innerHTML = buildCurrencyPanelContent();
+      refreshOpenPopupContent('currency', { force: true });
     }
   }
 
   function adjustResourceValue(valueAttr, maxAttr, delta) {
     const char = getSelectedChar();
     if (!char || !valueAttr) return;
+    if (CURRENT_POPUP_CHAR !== char) {
+      refreshOpenPopupContent('resource', { force: true });
+      setHudSyncStatus('warn', 'Cible modifiee : verifier le panneau avant action');
+      return;
+    }
 
     const valueModel = getCharAttrModel(char, valueAttr);
     const current = parseIntSafe(valueModel?.get('current'), 0);
@@ -3162,15 +3968,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       next = Math.min(next, maxValue);
     }
 
-    if (valueModel) {
-      valueModel.set('current', String(next));
-      if (typeof valueModel.save === 'function') valueModel.save();
-    } else if (char.attribs && typeof char.attribs.create === 'function') {
-      char.attribs.create({ name: valueAttr, current: String(next) });
-    }
+    setCharAttrValue(char, valueModel ? String(valueModel.get('name')) : valueAttr, String(next));
 
     if (currentSection === 'resource' && currentPopup) {
-      currentPopup.innerHTML = buildResourcesContent();
+      refreshOpenPopupContent('resource', { force: true });
     }
   }
 
@@ -3216,13 +4017,13 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
               <div class="tm-resource-item" data-label="${tooltip}">
                 <span class="${nameClass}">${escapeHtml(item.label)}</span>
                 <span class="tm-resource-qty">${escapeHtml(qtyDisplay)}</span>
-                <button
+                <button type="button"
                   class="tm-resource-step"
                   data-resource-attr="${escapeHtml(item.valueAttr)}"
                   data-resource-max="${escapeHtml(item.maxAttr || '')}"
                   data-resource-delta="1"
                   data-label="+1 ${escapeHtml(item.label)}">+</button>
-                <button
+                <button type="button"
                   class="tm-resource-step"
                   data-resource-attr="${escapeHtml(item.valueAttr)}"
                   data-resource-max="${escapeHtml(item.maxAttr || '')}"
@@ -3426,6 +4227,16 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     `;
   }
 
+  function buildModsContent() {
+    // En PJ, ce bouton reste le panneau des modificateurs globaux.
+    // En MJ, il sert de panneau rapide pour le token selectionne : traits PNJ + actions legendaires,
+    // avec le rendu detaille type sorts/capacites.
+    if (isCurrentPlayerGm()) {
+      return buildTraitsContent();
+    }
+    return buildGlobalModsContent();
+  }
+
   function setGlobalModifierActive(activeAttrName, masterFlag, active, section, rowId, field, key) {
     const char = getSelectedChar();
     if (!char || !activeAttrName) return;
@@ -3448,7 +4259,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     triggerNativeRecalc(key);
 
     // Re-apply once async updates settled (Roll20 sheet/UI latency).
-    setTimeout(() => {
+    hudLater(() => {
+      if (getSelectedChar() !== char) return;
       if (masterFlag) syncGlobalMasterFlags(masterFlag);
       recomputeGlobalModifierDerivedAttrs(key);
       triggerNativeRecalc(key);
@@ -3456,7 +4268,17 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }, 120);
   }
 
-  function getSheetDocuments() {
+  function invalidateSheetDocumentCache() {
+    SHEET_DOCUMENT_CACHE_AT = 0;
+    SHEET_DOCUMENT_CACHE = [];
+  }
+
+  function getSheetDocuments(forceFresh = false) {
+    const now = Date.now();
+    if (!forceFresh && SHEET_DOCUMENT_CACHE.length && now - SHEET_DOCUMENT_CACHE_AT <= SHEET_DOCUMENT_CACHE_TTL_MS) {
+      return SHEET_DOCUMENT_CACHE;
+    }
+
     const docs = [];
     const seen = new Set();
     const queue = [document];
@@ -3483,29 +4305,85 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       });
     }
 
+    SHEET_DOCUMENT_CACHE_AT = now;
+    SHEET_DOCUMENT_CACHE = docs;
     return docs;
   }
 
-  function queryAllSheetDocuments(selector) {
-    const results = [];
-    const seen = new Set();
-
-    getSheetDocuments().forEach((doc) => {
-      let nodes = [];
+  // BEGIN GENERATED: roll20/sheets.ts
+  "use strict";
+  /** Explicit ownership only: no sheet title, visibility or first-frame heuristics. */
+  function roll20SheetOwner(node) {
+      let current = node;
+      const owners = new Set();
+      const visited = new Set();
       try {
-        nodes = Array.from(doc.querySelectorAll(selector));
-      } catch (_error) {
-        nodes = [];
+          while (current && !visited.has(current)) {
+              if (!current.isConnected)
+                  return '';
+              visited.add(current);
+              for (const attr of ['data-characterid', 'data-character-id']) {
+                  const owner = current.getAttribute(attr)?.trim();
+                  if (owner)
+                      owners.add(owner);
+              }
+              if (owners.size > 1)
+                  return '';
+              if (current.parentElement) {
+                  current = current.parentElement;
+              }
+              else {
+                  const doc = current.ownerDocument;
+                  const frame = doc.defaultView?.frameElement;
+                  if (frame && frame.contentDocument !== doc)
+                      return '';
+                  current = frame ?? null;
+              }
+          }
+          return owners.size === 1 ? [...owners][0] : '';
       }
+      catch {
+          return '';
+      }
+  }
+  function roll20OwnedSheetNodes(documents, selector, owner) {
+      if (!owner)
+          return [];
+      const result = new Set();
+      for (const doc of documents) {
+          try {
+              for (const node of Array.from(doc.querySelectorAll(selector))) {
+                  if (roll20SheetOwner(node) === owner)
+                      result.add(node);
+              }
+          }
+          catch { /* inaccessible or invalid document */ }
+      }
+      return [...result];
+  }
+  // END GENERATED: roll20/sheets.ts
 
-      nodes.forEach((node) => {
-        if (!node || seen.has(node)) return;
-        seen.add(node);
-        results.push(node);
-      });
-    });
+  function queryAllSheetDocuments(selector) {
+    const owner = getCharacterId(getSelectedChar());
+    return roll20OwnedSheetNodes(getSheetDocuments(true), selector, owner);
+  }
 
-    return results;
+  function querySheetDocument(selector) {
+    return queryAllSheetDocuments(selector)[0] || null;
+  }
+
+  function isOwnedSheetNode(node, char = getSelectedChar()) {
+    return Boolean(char && char === getSelectedChar() && roll20SheetOwner(node) === getCharacterId(char));
+  }
+
+  function isElementNode(node) {
+    return Boolean(node && node.nodeType === 1);
+  }
+
+  function clickOwnedSheetNode(node, char) {
+    if (!isOwnedSheetNode(node, char) || typeof node.click !== 'function') return false;
+    node.click();
+    return true;
   }
 
   function isInputNode(node) {
@@ -3551,37 +4429,33 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function invokeSheetFunction(functionName, ...args) {
+    const char = getSelectedChar();
+    const id = getCharacterId(char);
     const fnName = String(functionName || '').trim();
-    if (!fnName) return false;
+    if (!id || !fnName) return false;
 
-    const contexts = [];
-    const seen = new Set();
-    const pushContext = (ctx) => {
-      if (!ctx || seen.has(ctx)) return;
-      seen.add(ctx);
-      contexts.push(ctx);
-    };
-
-    pushContext(window);
-    getSheetDocuments().forEach((doc) => pushContext(doc?.defaultView || null));
-
-    let called = false;
-    contexts.forEach((ctx) => {
-      const fn = ctx?.[fnName];
-      if (typeof fn !== 'function') return;
-      try {
-        fn(...args);
-        called = true;
-      } catch (_error) {}
-    });
-
-    return called;
+    // A worker's window must itself be bound to the sheet, not merely contain a matching control.
+    // Never broadcast calls into the tabletop window or unverified frames.
+    const contexts = getSheetDocuments(true).filter(doc => {
+      if (doc === document || roll20SheetOwner(doc.documentElement) !== id) return false;
+      const markers = Array.from(doc.querySelectorAll('[data-characterid], [data-character-id]'));
+      return markers.every(node => roll20SheetOwner(node) === id);
+    }).map(doc => doc.defaultView).filter(ctx => typeof ctx?.[fnName] === 'function');
+    if (contexts.length !== 1 || getSelectedChar() !== char) return false;
+    try {
+      contexts[0][fnName](...args);
+      return true;
+    } catch (error) {
+      pushHudDebugEvent('sheet:worker-error', { functionName: fnName, error: String(error) }, { dedupeMs: 1000 });
+      return false;
+    }
   }
 
   function setSheetCheckboxByAttrName(attrName, checked) {
     if (!attrName) return false;
 
-    const inputs = queryAllSheetDocuments(`[name="attr_${attrName}"]`).sort(
+    const char = getSelectedChar();
+    const inputs = queryAllSheetDocuments(`[name="attr_${escapeAttrSelectorValue(attrName)}"]`).sort(
       (a, b) => rankSheetInputNode(b) - rankSheetInputNode(a)
     );
     if (!inputs.length) return false;
@@ -3593,8 +4467,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       const type = String(input.type || '').toLowerCase();
       if (type !== 'checkbox' && type !== 'radio') return;
       if (input.checked === checked) return;
-      input.click();
-      changed = true;
+      changed = clickOwnedSheetNode(input, char) || changed;
     });
 
     return changed;
@@ -3602,28 +4475,31 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
   function setSheetInputValueByAttrName(attrName, value) {
     if (!attrName) return false;
-    const inputs = queryAllSheetDocuments(`[name="attr_${attrName}"]`);
+    const char = getSelectedChar();
+    const inputs = queryAllSheetDocuments(`[name="attr_${escapeAttrSelectorValue(attrName)}"]`);
     if (!inputs.length) return false;
 
     const rawValue = String(value ?? '');
     let changed = false;
 
     inputs.forEach((input) => {
-      if (!isFormControlNode(input)) return;
+      if (!isFormControlNode(input) || !isOwnedSheetNode(input, char)) return;
 
+      let inputChanged = false;
       if (isInputNode(input) && (input.type === 'checkbox' || input.type === 'radio')) {
         const shouldCheck = rawValue !== '0' && rawValue !== '' && rawValue !== 'false';
         if (input.checked !== shouldCheck) {
-          input.click();
-          changed = true;
+          inputChanged = clickOwnedSheetNode(input, char);
         }
       } else if (input.value !== rawValue) {
         input.value = rawValue;
-        changed = true;
+        inputChanged = true;
       }
 
-      dispatchControlEvent(input, 'input');
-      dispatchControlEvent(input, 'change');
+      if (!inputChanged) return;
+      changed = true;
+      if (isOwnedSheetNode(input, char)) dispatchControlEvent(input, 'input');
+      if (isOwnedSheetNode(input, char)) dispatchControlEvent(input, 'change');
     });
 
     return changed;
@@ -3632,6 +4508,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function setSheetRepeatingCheckbox(section, rowId, field, checked) {
     if (!section || !rowId || !field) return false;
 
+    const char = getSelectedChar();
     const sectionShort = section.replace(/^repeating_/, '');
     const fullAttrName = `repeating_${sectionShort}_${rowId}_${field}`;
     const targetValue = checked ? '1' : '0';
@@ -3661,44 +4538,42 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       ).sort((a, b) => rankSheetInputNode(b) - rankSheetInputNode(a));
       let toggledCheckbox = false;
       inputs.forEach((input) => {
-        if (!isInputNode(input)) return;
+        if (!isInputNode(input) || !isOwnedSheetNode(input, char)) return;
         const type = String(input.type || '').toLowerCase();
         if (type === 'checkbox' || type === 'radio') {
           if (!toggledCheckbox && input.checked !== checked) {
-            input.click();
-            changed = true;
-            toggledCheckbox = true;
+            toggledCheckbox = clickOwnedSheetNode(input, char);
+            changed = toggledCheckbox || changed;
           }
         } else if (input.value !== targetValue) {
           input.value = targetValue;
           changed = true;
         }
 
-        dispatchControlEvent(input, 'input');
-        dispatchControlEvent(input, 'change');
+        if (isOwnedSheetNode(input, char)) dispatchControlEvent(input, 'input');
+        if (isOwnedSheetNode(input, char)) dispatchControlEvent(input, 'change');
       });
     });
 
     // Fallback to explicit full attr name used by repeating rows in some DOM variants.
     const exactAttrInputs = queryAllSheetDocuments(`[name="attr_${fullAttrName}"]`);
     exactAttrInputs.forEach((input) => {
-      if (!isInputNode(input)) return;
+      if (!isInputNode(input) || !isOwnedSheetNode(input, char)) return;
       const type = String(input.type || '').toLowerCase();
       if (type === 'checkbox' || type === 'radio') {
         if (input.checked === checked) return;
-        input.click();
-        changed = true;
+        changed = clickOwnedSheetNode(input, char) || changed;
       } else if (input.value !== targetValue) {
         input.value = targetValue;
         changed = true;
       }
 
-      dispatchControlEvent(input, 'input');
-      dispatchControlEvent(input, 'change');
+      if (isOwnedSheetNode(input, char)) dispatchControlEvent(input, 'input');
+      if (isOwnedSheetNode(input, char)) dispatchControlEvent(input, 'change');
     });
 
     // Final safety: update hidden/non-checkbox versions of the same repeating attribute.
-    setSheetInputValueByAttrName(fullAttrName, targetValue);
+    if (getSelectedChar() === char) setSheetInputValueByAttrName(fullAttrName, targetValue);
 
     return changed;
   }
@@ -3755,8 +4630,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     const nextAc = baseAc + activeMod;
     if (nextAc !== currentAc) {
-      acAttr.set('current', String(nextAc));
-      if (typeof acAttr.save === 'function') acAttr.save();
+      if (!setCharAttrValue(char, String(acAttr.get('name')), String(nextAc))) return;
     }
 
     setCharAttrValue(char, HUD_AC_BASE_ATTR, String(baseAc));
@@ -3779,7 +4653,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     if (!key || key === 'ac') {
       invokeSheetFunction('update_ac');
-      setTimeout(syncArmorClassFromGlobalMods, 90);
+      const char = getSelectedChar();
+      hudLater(() => { if (getSelectedChar() === char) syncArmorClassFromGlobalMods(); }, 90);
     }
   }
 
@@ -3887,8 +4762,40 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
 /* ================= REPEATING ATTACKS ================= */
 
+  function getRepeatingSectionCacheKey(char, section, attrs) {
+    const charId = getCharacterId(char) || 'unknown';
+    const attrCount = Array.isArray(attrs) ? attrs.length : 0;
+    return `${charId}::${section}::${attrCount}::${REPEATING_SECTION_CACHE_REV}`;
+  }
+
+  function pruneRepeatingSectionCache() {
+    if (REPEATING_SECTION_CACHE.size <= REPEATING_SECTION_CACHE_MAX) return;
+    const overflow = REPEATING_SECTION_CACHE.size - REPEATING_SECTION_CACHE_MAX;
+    Array.from(REPEATING_SECTION_CACHE.keys())
+      .slice(0, Math.max(0, overflow))
+      .forEach((key) => REPEATING_SECTION_CACHE.delete(key));
+  }
+
+  function invalidateRepeatingSectionCache() {
+    REPEATING_SECTION_CACHE_REV += 1;
+    REPEATING_SECTION_CACHE.clear();
+  }
+
+  function invalidateRepeatingSectionCacheForAttrName(char, attrName) {
+    const name = String(attrName || '').trim();
+    if (!name) return;
+    if (/^repeating_[^_]+_/i.test(name) || name.startsWith('_reporder_repeating_')) {
+      invalidateRepeatingSectionCache(char);
+    }
+  }
+
   function getRepeatingSectionRows(char, section) {
     const attrs = char?.attribs?.models || [];
+    const cacheKey = getRepeatingSectionCacheKey(char, section, attrs);
+    const cached = REPEATING_SECTION_CACHE.get(cacheKey);
+    if (cached && Date.now() - cached.at <= REPEATING_SECTION_CACHE_TTL_MS) {
+      return cached.rows;
+    }
     const repOrderAttr = `_reporder_${section}`;
     const rowRegex = new RegExp(`^${escapeRegExp(section)}_([^_]+)_(.+)$`);
     const byRowId = new Map();
@@ -3932,6 +4839,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       .sort((a, b) => a.rowId.localeCompare(b.rowId))
       .forEach((row) => rows.push(row));
 
+    REPEATING_SECTION_CACHE.set(cacheKey, { at: Date.now(), rows });
+    pruneRepeatingSectionCache();
     return rows;
   }
 
@@ -4172,17 +5081,99 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (key === 'don') return 'tm-trait-don';
     if (key === 'historique') return 'tm-trait-historique';
     if (key === 'objet') return 'tm-trait-objet';
+    if (key === 'traits' || key === 'traitspnj' || key === 'pnjtraits') return 'tm-trait-npc';
+    if (key === 'legendaires' || key === 'legendaire' || key === 'legendary' || key === 'actionslegendaires') return 'tm-trait-legendary';
     return 'tm-trait-autre';
+  }
+
+  function getNpcTraitDescription(fields) {
+    const direct = pickRowFieldValue(fields, [
+      'description',
+      'desc',
+      'content',
+      'details',
+      'text',
+      'trait_description',
+    ]);
+    if (direct) return direct;
+
+    const parts = [];
+    const attackType = pickRowFieldValue(fields, ['attack_type']);
+    const attackRange = pickRowFieldValue(fields, ['attack_range', 'range', 'reach']);
+    const toHit = pickRowFieldValue(fields, ['attack_tohitrange', 'attack_tohit', 'tohit']);
+    const target = pickRowFieldValue(fields, ['attack_target', 'target']);
+    const damage1 = pickRowFieldValue(fields, ['attack_damage', 'damage']);
+    const damageType1 = pickRowFieldValue(fields, ['attack_damagetype', 'damagetype']);
+    const damage2 = pickRowFieldValue(fields, ['attack_damage2', 'damage2']);
+    const damageType2 = pickRowFieldValue(fields, ['attack_damagetype2', 'damagetype2']);
+
+    if (attackType || toHit || attackRange) {
+      const line = [attackType, toHit, attackRange ? `portée/allonge ${attackRange}` : '', target].filter(Boolean).join(' · ');
+      if (line) parts.push(line);
+    }
+    if (damage1 || damage2) {
+      const d1 = [damage1, damageType1].filter(Boolean).join(' ');
+      const d2 = [damage2, damageType2].filter(Boolean).join(' ');
+      const line = [d1, d2].filter(Boolean).join(' + ');
+      if (line) parts.push(`Dégâts : ${line}`);
+    }
+
+    return parts.join('\n');
+  }
+
+  function addTraitGroupItem(groupsMap, source, item) {
+    if (!groupsMap.has(source)) groupsMap.set(source, []);
+    groupsMap.get(source).push(item);
+  }
+
+  function appendNpcTraitRows(char, groupsMap) {
+    const npcRows = getRepeatingSectionRows(char, 'repeating_npctrait');
+    npcRows.forEach((row) => {
+      const name = pickRowFieldValue(row.fields, ['name', 'traitname', 'trait_name', 'title']);
+      if (!name) return;
+      const description = getNpcTraitDescription(row.fields);
+      addTraitGroupItem(groupsMap, 'Traits', {
+        key: `npc-trait:${row.rowId}`,
+        rowId: row.rowId,
+        section: 'repeating_npctrait',
+        rollAction: 'npc_roll_output',
+        name,
+        source: 'Traits',
+        description,
+        summary: shortSummary(description, 120),
+        rollAttr: `repeating_npctrait_${row.rowId}_npc_roll_output`,
+      });
+    });
+
+    const legendaryRows = getRepeatingSectionRows(char, 'repeating_npcaction-l');
+    legendaryRows.forEach((row) => {
+      const name = pickRowFieldValue(row.fields, ['name', 'actionname', 'title']);
+      if (!name) return;
+      const description = getNpcTraitDescription(row.fields);
+      addTraitGroupItem(groupsMap, 'Légendaires', {
+        key: `npc-legendary:${row.rowId}`,
+        rowId: row.rowId,
+        section: 'repeating_npcaction-l',
+        rollAction: 'npc_action',
+        name,
+        source: 'Légendaires',
+        description,
+        summary: shortSummary(description, 120),
+        rollAttr: `repeating_npcaction-l_${row.rowId}_npc_action`,
+      });
+    });
   }
 
   function getTraitsState() {
     const char = getSelectedChar();
     if (!char) return { groups: [], selected: null };
 
-    const sourceOrder = ['Classe', 'Racial', 'Don', 'Historique', 'Objet', 'Autre'];
+    const sourceOrder = ['Traits', 'Légendaires', 'Classe', 'Racial', 'Don', 'Historique', 'Objet', 'Autre'];
     const groupsMap = new Map(sourceOrder.map((source) => [source, []]));
-    const rows = getRepeatingSectionRows(char, 'repeating_traits');
 
+    appendNpcTraitRows(char, groupsMap);
+
+    const rows = getRepeatingSectionRows(char, 'repeating_traits');
     rows.forEach((row) => {
       const name = pickRowFieldValue(row.fields, ['name', 'traitname', 'trait_name', 'title']);
       if (!name) return;
@@ -4201,9 +5192,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         'rollTrait';
       const rollAttr = `repeating_traits_${row.rowId}_${rollFieldKey}`;
 
-      groupsMap.get(source).push({
+      addTraitGroupItem(groupsMap, source, {
         key,
         rowId: row.rowId,
+        section: 'repeating_traits',
+        rollAction: rollFieldKey,
         name,
         source,
         description,
@@ -4233,12 +5226,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function buildTraitsContent() {
     const state = getTraitsState();
     if (!state.groups.length) {
-      return `
-        <div class="tm-hud-wrap">
-          <div class="tm-mod-title">Capacités</div>
-          <div class="tm-mod-empty">Aucune capacité détectée</div>
-        </div>
-      `;
+      return hudPanelHtml(
+        'Capacités',
+        '<div class="tm-mod-title">Capacités</div><div class="tm-mod-empty">Aucune capacité détectée</div>'
+      );
     }
 
     const groupsHtml = state.groups
@@ -4257,7 +5248,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
                     item.summary ? `${item.name} : ${item.summary}` : `Capacité : ${item.name}`
                   );
                   return `
-                    <button
+                    <button type="button"
                       class="tm-list-item ${sourceClass} ${activeClass}"
                       data-trait-item="${escapeHtml(item.key)}"
                       data-label="${tooltip}">
@@ -4272,7 +5263,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
         return `
           <div class="tm-fold-block ${sourceClass}">
-            <button
+            <button type="button"
               class="tm-fold-toggle tm-trait-source-toggle ${sourceClass} ${isOpen ? 'is-open' : 'is-closed'}"
               data-trait-source="${escapeHtml(group.source)}"
               aria-expanded="${isOpen ? 'true' : 'false'}"
@@ -4293,9 +5284,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       : '<span class="tm-detail-empty">Clique sur une capacité pour afficher sa description.</span>';
     const detailAction = selected
       ? `
-        <button
+        <button type="button"
           class="tm-detail-chat"
           data-trait-rowid="${escapeHtml(selected.rowId)}"
+          data-trait-section="${escapeHtml(selected.section || 'repeating_traits')}"
+          data-trait-rollaction="${escapeHtml(selected.rollAction || '')}"
           data-trait-name="${escapeHtml(selected.name)}"
           data-trait-rollattr="${escapeHtml(selected.rollAttr || '')}"
           data-label="Envoyer ${escapeHtml(selected.name)} dans le chat">
@@ -4304,21 +5297,15 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       `
       : '';
 
-    return `
-      <div class="tm-hud-wrap tm-hud-wrap-split">
-        <div class="tm-hud-split-left">
-          <div class="tm-mod-title">Capacités</div>
-          ${groupsHtml}
-        </div>
-        <div class="tm-hud-split-right">
-          <div class="tm-detail-panel">
-            <div class="tm-detail-title">${detailTitle}</div>
-            ${detailAction}
-            <div class="tm-detail-body">${detailBody}</div>
-          </div>
-        </div>
-      </div>
-    `;
+    return hudSplitPanelHtml(
+      'Capacités',
+      `<div class="tm-mod-title">Capacités</div>${groupsHtml}`,
+      `<div class="tm-detail-panel">
+        <div class="tm-detail-title">${detailTitle}</div>
+        ${detailAction}
+        <div class="tm-detail-body">${detailBody}</div>
+      </div>`
+    );
   }
 
 /* ================= EQUIPMENT ================= */
@@ -4362,12 +5349,130 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       : rounded.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
   }
 
-  function computeEquippedInventoryWeightTotal(char) {
+
+  function equipmentSyncKey(char, attrName) {
+    const characterId = getCharacterId(char);
+    const name = String(attrName || '').trim();
+    return characterId && name ? JSON.stringify([characterId, name]) : '';
+  }
+
+  function clearEquipmentSync() {
+    EQUIPMENT_SYNC_QUEUE.clear();
+    EQUIPMENT_PENDING_STATES.clear();
+    EQUIPMENT_NATIVE_BURST = false;
+  }
+
+  function pruneEquipmentPendingStates() {
+    const now = Date.now();
+    EQUIPMENT_PENDING_STATES.forEach((entry, key) => {
+      if (!entry || now - entry.at > EQUIPMENT_PENDING_STATE_TTL_MS) {
+        EQUIPMENT_PENDING_STATES.delete(key);
+      }
+    });
+  }
+
+  function setEquipmentPendingState(char, attrName, checked) {
+    const key = equipmentSyncKey(char, attrName);
+    if (!key) return;
+    pruneEquipmentPendingStates();
+    EQUIPMENT_PENDING_STATES.set(key, { checked: Boolean(checked), at: Date.now() });
+  }
+
+  function clearEquipmentPendingState(char, attrName) {
+    const key = equipmentSyncKey(char, attrName);
+    if (key) EQUIPMENT_PENDING_STATES.delete(key);
+  }
+
+  function getEquipmentPendingState(char, attrName) {
+    const key = equipmentSyncKey(char, attrName);
+    if (!key) return null;
+    pruneEquipmentPendingStates();
+    return EQUIPMENT_PENDING_STATES.get(key) || null;
+  }
+
+  function getInventoryRowEquipmentAttrName(row, equipField) {
+    const rid = String(row?.rowId || '').trim();
+    const field = String(equipField || '').trim();
+    if (!rid || !field) return '';
+    return `repeating_inventory_${rid}_${field}`;
+  }
+
+  function findRepeatingSheetCheckbox(section, rowId, field) {
+    if (!section || !rowId || !field) return null;
+
+    const escRowId = escapeAttrSelectorValue(rowId);
+    const rowSelectors = [
+      `fieldset.${section} .repitem[data-reprowid="${escRowId}"]`,
+      `.repcontainer[data-groupname="${escapeAttrSelectorValue(section)}"] .repitem[data-reprowid="${escRowId}"]`,
+      `.repitem[data-reprowid="${escRowId}"]`,
+      `[data-reprowid="${escRowId}"]`,
+      `.repitem[data-itemid="${escRowId}"]`,
+      `[data-itemid="${escRowId}"]`,
+    ];
+
+    const rows = [];
+    const seenRows = new Set();
+    rowSelectors.forEach((rowSelector) => {
+      queryAllSheetDocuments(rowSelector).forEach((rowEl) => {
+        if (!rowEl || seenRows.has(rowEl)) return;
+        seenRows.add(rowEl);
+        rows.push(rowEl);
+      });
+    });
+
+    const candidates = [];
+    rows.forEach((rowEl) => {
+      Array.from(rowEl.querySelectorAll(`input[name="attr_${field}"], input[name$="_${field}"]`)).forEach((input) => {
+        if (!isInputNode(input) || !isOwnedSheetNode(input)) return;
+        const type = String(input.type || '').toLowerCase();
+        if (type !== 'checkbox' && type !== 'radio') return;
+        candidates.push(input);
+      });
+    });
+
+    candidates.sort((a, b) => rankSheetInputNode(b) - rankSheetInputNode(a));
+    return candidates[0] || null;
+  }
+
+  function readSheetCheckboxOnValue(section, rowId, field) {
+    const checkbox = findRepeatingSheetCheckbox(section, rowId, field);
+    if (!checkbox) return '1';
+    const value = String(checkbox.value || '').trim();
+    return value && value !== '0' ? value : '1';
+  }
+
+  function getInventoryRowFieldValue(row, candidates) {
+    const fields = row?.fields || {};
+    const key = pickRowFieldKey(fields, candidates);
+    if (key) {
+      const domValue = getRepeatingRowFieldFromDom('repeating_inventory', row.rowId, `attr_${key}`);
+      if (domValue !== '') return domValue;
+    }
+    return pickRowFieldValue(fields, candidates);
+  }
+
+  function getInventoryRowEquipped(char, row, equipField) {
+    if (!equipField) return false;
+
+    const fullAttrName = getInventoryRowEquipmentAttrName(row, equipField);
+    const pending = getEquipmentPendingState(char, fullAttrName);
+    if (pending) return Boolean(pending.checked);
+
+    const checkbox = findRepeatingSheetCheckbox('repeating_inventory', row.rowId, equipField);
+    if (checkbox) return Boolean(checkbox.checked);
+
+    const domValue = getRepeatingRowFieldFromDom('repeating_inventory', row.rowId, `attr_${equipField}`);
+    if (domValue !== '') return sheetCheckboxValue(domValue);
+    return sheetCheckboxValue(row.fields[equipField]);
+  }
+
+  function computeInventoryWeightTotal(char, options = null) {
     const rows = getRepeatingSectionRows(char, 'repeating_inventory');
+    const opts = { equippedOnly: false, ...(options || {}) };
     let total = 0;
 
     rows.forEach((row) => {
-      const name = pickRowFieldValue(row.fields, ['itemname', 'name', 'item', 'item_name']);
+      const name = getInventoryRowFieldValue(row, ['itemname', 'name', 'item', 'item_name']);
       if (!name) return;
 
       const marker = name.match(/^\s*\[CAT\]\s*(.+)\s*$/i);
@@ -4380,11 +5485,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         'isequipped',
         'equip',
       ]);
-      const equipped = equipField ? sheetCheckboxValue(row.fields[equipField]) : false;
-      if (!equipped) return;
 
-      const countRaw = pickRowFieldValue(row.fields, ['itemcount', 'count', 'qty', 'quantity']);
-      const weightRaw = pickRowFieldValue(row.fields, ['itemweight', 'weight', 'lbs', 'lb']);
+      if (opts.equippedOnly && !getInventoryRowEquipped(char, row, equipField)) return;
+
+      const countRaw = getInventoryRowFieldValue(row, ['itemcount', 'count', 'qty', 'quantity']);
+      const weightRaw = getInventoryRowFieldValue(row, ['itemweight', 'weight', 'lbs', 'lb']);
       const count = parseEquipmentNumber(countRaw, 1);
       const weight = parseEquipmentNumber(weightRaw, 0);
       if (!Number.isFinite(count) || !Number.isFinite(weight)) return;
@@ -4393,6 +5498,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     });
 
     return total;
+  }
+
+  function computeEquippedInventoryWeightTotal(char) {
+    return computeInventoryWeightTotal(char, { equippedOnly: true });
   }
 
   function recomputeInventoryWeightTotal(char = null) {
@@ -4404,6 +5513,67 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     setCharAttrValue(targetChar, 'weighttotal', value);
     setSheetInputValueByAttrName('weighttotal', value);
     return value;
+  }
+
+
+  function scheduleEquipmentSyncAfterChange(char, attrName, checked, options = null) {
+    const key = equipmentSyncKey(char, attrName);
+    if (!key || getSelectedChar() !== char) return;
+
+    const opts = { nativeSheetSynced: false, checkedValue: '1', ...(options || {}) };
+    const nextValue = checked ? String(opts.checkedValue || '1') : '0';
+    const delays = [0, 90, 250, 650, 1300];
+    const characterId = getCharacterId(char);
+    const observedModelMatches = () => {
+      const attr = getCharAttrModel(char, attrName);
+      return Boolean(attr && sheetCheckboxValue(attr.get('current')) === Boolean(checked));
+    };
+
+    if (!EQUIPMENT_SYNC_QUEUE.size()) EQUIPMENT_NATIVE_BURST = false;
+    if (opts.nativeSheetSynced) EQUIPMENT_NATIVE_BURST = true;
+    setEquipmentPendingState(char, attrName, checked);
+    setHudSyncStatus('sync', 'Synchronisation equipement');
+
+    EQUIPMENT_SYNC_QUEUE.start(key, delays, (attempt) => {
+      if (getSelectedChar() !== char) return false;
+      invalidateRepeatingSectionCacheForAttrName(char, attrName);
+
+      // Write the fallback model once, never replay a stale user intent on retries.
+      // Native sheet workers remain authoritative when their checkbox was clicked.
+      if (!opts.nativeSheetSynced && attempt === 0) setCharAttrValue(char, attrName, nextValue);
+      if (getSelectedChar() !== char) return false;
+
+      const functions = ['update_inventory', 'update_inventory_totals', 'update_inventory_total', 'update_weight', 'update_encumbrance'];
+      if (!opts.nativeSheetSynced) functions.push('update_load', 'update_carried_weight', 'update_carry_weight', 'update_equipment');
+      for (const name of functions) {
+        if (getSelectedChar() !== char) return false;
+        invokeSheetFunction(name);
+      }
+      if (getSelectedChar() !== char) return false;
+      if (observedModelMatches()) clearEquipmentPendingState(char, attrName);
+      // The fallback path retains its existing weight recomputation contract.
+      if (!opts.nativeSheetSynced && !EQUIPMENT_NATIVE_BURST) recomputeInventoryWeightTotal(char);
+
+      renderHpState();
+      if (currentSection === 'equipment' && currentPopup) refreshOpenPopupContent('equipment', { force: true });
+      updateHudSyncIndicator();
+      return true;
+    }, (result, error) => {
+      clearEquipmentPendingState(char, attrName);
+      if (!EQUIPMENT_SYNC_QUEUE.size()) EQUIPMENT_NATIVE_BURST = false;
+      if (getSelectedChar() !== char) return;
+      invalidateRepeatingSectionCacheForAttrName(char, attrName);
+      if (currentSection === 'equipment' && currentPopup) refreshOpenPopupContent('equipment', { force: true });
+      updateHudSyncIndicator();
+      const observed = result === 'done' && observedModelMatches();
+      if (!observed) setHudSyncStatus('warn', 'Synchronisation equipement non confirmee');
+      pushHudDebugEvent('equipment:sync-complete', {
+        characterId, attrName, checked, observed, result,
+        error: error ? String(error) : '',
+        nativeSheetSynced: opts.nativeSheetSynced,
+        weight: getInventoryWeightSyncState(char),
+      }, { dedupeMs: 0 });
+    });
   }
 
   function getEquipmentState() {
@@ -4441,7 +5611,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       ]);
 
       const equipAttr = `repeating_inventory_${row.rowId}_${equipField || 'equipped'}`;
-      const equipped = equipField ? sheetCheckboxValue(row.fields[equipField]) : false;
+      const equipped = getInventoryRowEquipped(char, row, equipField);
 
       ensureCategory(currentCategory).push({
         key: `equip:${row.rowId}`,
@@ -4474,12 +5644,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function buildEquipmentContent() {
     const state = getEquipmentState();
     if (!state.groups.length) {
-      return `
-        <div class="tm-hud-wrap">
-          <div class="tm-mod-title">Équipement</div>
-          <div class="tm-mod-empty">Aucun item détecté</div>
-        </div>
-      `;
+      return hudPanelHtml(
+        'Équipement',
+        '<div class="tm-mod-title">Équipement</div><div class="tm-mod-empty">Aucun item détecté</div>'
+      );
     }
 
     const categoriesHtml = state.groups
@@ -4489,7 +5657,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         const tooltip = escapeHtml(`Catégorie : ${group.category} (${group.items.length})`);
 
         return `
-          <button
+          <button type="button"
             class="tm-fold-toggle tm-equip-category-btn${activeClass}"
             data-equip-category="${escapeHtml(group.category)}"
             data-label="${tooltip}">
@@ -4518,23 +5686,18 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
           .join('')
       : '<div class="tm-mod-empty">Aucun item dans cette catégorie</div>';
 
-    return `
-      <div class="tm-hud-wrap tm-hud-wrap-split">
-        <div class="tm-hud-split-left">
-          <div class="tm-mod-title">Équipement</div>
-          <div class="tm-fold-block tm-fold-up">
-            <div class="tm-fold-toggle tm-equip-static-toggle">Catégories</div>
-            <div class="tm-fold-list tm-equip-cat-list">${categoriesHtml}</div>
-          </div>
-        </div>
-        <div class="tm-hud-split-right">
-          <div class="tm-detail-panel tm-equip-detail-panel">
-            <div class="tm-detail-title">${selectedTitle}</div>
-            <div class="tm-fold-list tm-equip-detail-list">${itemsHtml}</div>
-          </div>
-        </div>
-      </div>
-    `;
+    return hudSplitPanelHtml(
+      'Équipement',
+      `<div class="tm-mod-title">Équipement</div>
+       <div class="tm-fold-block tm-fold-up">
+         <div class="tm-fold-toggle tm-equip-static-toggle">Catégories</div>
+         <div class="tm-fold-list tm-equip-cat-list">${categoriesHtml}</div>
+       </div>`,
+      `<div class="tm-detail-panel tm-equip-detail-panel">
+        <div class="tm-detail-title">${selectedTitle}</div>
+        <div class="tm-fold-list tm-equip-detail-list">${itemsHtml}</div>
+      </div>`
+    );
   }
 
 /* ================= SPELLS ================= */
@@ -4876,7 +6039,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
 
     if (currentSection === 'spells' && currentPopup) {
-      currentPopup.innerHTML = buildSpellsContent();
+      refreshOpenPopupContent('spells', { force: true });
     }
   }
 
@@ -4956,14 +6119,13 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const escRid = escapeAttrSelectorValue(rid);
     const rowEl = getRepeatingRowElementFromDom(sec, rid, spellName);
 
-    if (rowEl instanceof Element) {
+    if (isElementNode(rowEl)) {
       const outputBtn =
         rowEl.querySelector('button[name="roll_output"][type="roll"]') ||
         rowEl.querySelector('button[name$="_output"][type="roll"]') ||
         rowEl.querySelector('button[name*="output"][type="roll"]');
-      if (outputBtn instanceof HTMLElement) {
-        outputBtn.click();
-        return true;
+      if (isElementNode(outputBtn)) {
+        if (clickOwnedSheetNode(outputBtn, char)) return true;
       }
     }
 
@@ -4985,10 +6147,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     ].filter(Boolean);
 
     for (const selector of buttonSelectors) {
-      const btn = document.querySelector(selector);
-      if (!(btn instanceof HTMLElement)) continue;
-      btn.click();
-      return true;
+      const btn = querySheetDocument(selector);
+      if (!(isElementNode(btn))) continue;
+      if (clickOwnedSheetNode(btn, char)) return true;
     }
 
     const attrCandidates = [
@@ -5060,16 +6221,15 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const escRid = escapeAttrSelectorValue(rid);
 
     const rowRoots = Array.from(
-      document.querySelectorAll(`[data-reprowid="${escRid}"], [data-itemid="${escRid}"], .repitem[data-reprowid="${escRid}"]`)
+      queryAllSheetDocuments(`[data-reprowid="${escRid}"], [data-itemid="${escRid}"], .repitem[data-reprowid="${escRid}"]`)
     );
     for (const rowEl of rowRoots) {
       const rollBtn =
         rowEl.querySelector('button[type="roll"]') ||
         rowEl.querySelector('button[name^="roll_"]') ||
         rowEl.querySelector('button[name*="roll"]');
-      if (rollBtn instanceof HTMLElement) {
-        rollBtn.click();
-        return true;
+      if (isElementNode(rollBtn)) {
+        if (clickOwnedSheetNode(rollBtn, char)) return true;
       }
     }
 
@@ -5086,10 +6246,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     ];
 
     for (const selector of buttonSelectors) {
-      const btn = document.querySelector(selector);
-      if (!(btn instanceof HTMLElement)) continue;
-      btn.click();
-      return true;
+      const btn = querySheetDocument(selector);
+      if (!(isElementNode(btn))) continue;
+      if (clickOwnedSheetNode(btn, char)) return true;
     }
 
     for (const attrName of attrCandidates) {
@@ -5118,7 +6277,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function readFormControlCurrentValue(control) {
-    if (control instanceof HTMLInputElement) {
+    if (!isOwnedSheetNode(control)) return '';
+    if (isInputNode(control)) {
       const type = String(control.type || '').toLowerCase();
       if (type === 'hidden') {
         const rawAttrValue = control.getAttribute('value');
@@ -5132,7 +6292,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       }
       return String(control.value || '').trim();
     }
-    if (control instanceof HTMLTextAreaElement || control instanceof HTMLSelectElement) {
+    if (isFormControlNode(control)) {
       return String(control.value || '').trim();
     }
     return '';
@@ -5144,8 +6304,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (!section || !label) return null;
 
     const escSection = escapeAttrSelectorValue(section);
-    const container = document.querySelector(`.repcontainer[data-groupname="${escSection}"]`);
-    if (!(container instanceof Element)) return null;
+    const container = querySheetDocument(`.repcontainer[data-groupname="${escSection}"]`);
+    if (!(isElementNode(container))) return null;
 
     const hint = String(rowIdHint || '').trim();
     const rows = Array.from(container.querySelectorAll('.repitem[data-reprowid], .repitem[data-itemid]'));
@@ -5176,18 +6336,18 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (section && rid) {
       const escSection = escapeAttrSelectorValue(section);
       const inSection =
-        document.querySelector(`.repcontainer[data-groupname="${escSection}"] .repitem[data-reprowid="${escRid}"]`) ||
-        document.querySelector(`.repcontainer[data-groupname="${escSection}"] [data-reprowid="${escRid}"]`) ||
-        document.querySelector(`.repcontainer[data-groupname="${escSection}"] [data-itemid="${escRid}"]`);
-      if (inSection instanceof Element) return inSection;
+        querySheetDocument(`.repcontainer[data-groupname="${escSection}"] .repitem[data-reprowid="${escRid}"]`) ||
+        querySheetDocument(`.repcontainer[data-groupname="${escSection}"] [data-reprowid="${escRid}"]`) ||
+        querySheetDocument(`.repcontainer[data-groupname="${escSection}"] [data-itemid="${escRid}"]`);
+      if (isElementNode(inSection)) return inSection;
     }
 
     if (rid) {
       const globalMatch =
-        document.querySelector(`.repitem[data-reprowid="${escRid}"]`) ||
-        document.querySelector(`[data-reprowid="${escRid}"]`) ||
-        document.querySelector(`[data-itemid="${escRid}"]`);
-      if (globalMatch instanceof Element) return globalMatch;
+        querySheetDocument(`.repitem[data-reprowid="${escRid}"]`) ||
+        querySheetDocument(`[data-reprowid="${escRid}"]`) ||
+        querySheetDocument(`[data-itemid="${escRid}"]`);
+      if (isElementNode(globalMatch)) return globalMatch;
     }
 
     return findSpellRowElementByName(section, spellName, rid);
@@ -5202,7 +6362,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const escName = escapeAttrSelectorValue(name);
 
     const rowEl = getRepeatingRowElementFromDom(sectionName, rid);
-    if (!(rowEl instanceof Element)) return '';
+    if (!(isElementNode(rowEl))) return '';
 
     const pickValue = (controls) => {
       let fallback = '';
@@ -5262,7 +6422,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function readSpellRowStateFromDom(rowEl) {
-    if (!(rowEl instanceof Element)) return null;
+    if (!isElementNode(rowEl) || !isOwnedSheetNode(rowEl)) return null;
 
     const gatherControlsByName = (attrName, preferClass = '') => {
       const escName = escapeAttrSelectorValue(attrName);
@@ -5337,8 +6497,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (!section) return map;
 
     const escSection = escapeAttrSelectorValue(section);
-    const container = document.querySelector(`.repcontainer[data-groupname="${escSection}"]`);
-    if (!(container instanceof Element)) return map;
+    const container = querySheetDocument(`.repcontainer[data-groupname="${escSection}"]`);
+    if (!(isElementNode(container))) return map;
 
     const rowElements = Array.from(container.querySelectorAll('.repitem[data-reprowid], .repitem[data-itemid]'));
     rowElements.forEach((rowEl) => {
@@ -5500,17 +6660,15 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function buildSpellsContent() {
     const state = getSpellsState();
     if (!state.levels.length) {
-      return `
-        <div class="tm-hud-wrap">
-          <div class="tm-mod-title">Sorts</div>
-          <div class="tm-mod-empty">Aucun sort détecté</div>
-        </div>
-      `;
+      return hudPanelHtml(
+        'Sorts',
+        '<div class="tm-mod-title">Sorts</div><div class="tm-mod-empty">Aucun sort détecté</div>'
+      );
     }
 
     const filterToggle = state.hasMemorized
       ? `
-        <button class="tm-spell-filter-toggle" data-spell-toggle-all="1" data-label="Filtre de sorts">
+        <button type="button" class="tm-spell-filter-toggle" data-spell-toggle-all="1" data-label="Filtre de sorts">
           ${state.filterMemOnly ? 'Afficher tous les sorts' : 'Réduire aux mémorisés'}
         </button>
       `
@@ -5546,7 +6704,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
                         data-spell-mem-attr="${escapeHtml(spell.preparedAttr || '')}"
                         ${spell.level === 0 ? 'data-spell-cantrip="1" disabled' : ''}
                         ${spell.memorized ? 'checked' : ''}>
-                      <button
+                      <button type="button"
                         class="tm-list-item tm-spell-item ${activeClass} ${spell.memorized ? 'is-memorized' : 'is-unmemorized'}"
                         data-spell-item="${escapeHtml(spell.key)}"
                         data-spell-rowid="${escapeHtml(spell.rowId)}"
@@ -5571,7 +6729,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
                 <span class="tm-spell-slot-count ${group.slots.remaining <= 0 ? 'is-empty' : ''}">
                   ${escapeHtml(group.slots.remaining)}/${escapeHtml(group.slots.max)}
                 </span>
-                <button
+                <button type="button"
                   class="tm-spell-slot-use"
                   data-spell-slot-use="${escapeHtml(group.level)}"
                   data-label="Utiliser 1 emplacement de niveau ${escapeHtml(group.level)}">-</button>
@@ -5582,7 +6740,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         return `
           <div class="tm-fold-block">
             <div class="tm-spell-level-head">
-              <button
+              <button type="button"
                 class="tm-fold-toggle tm-spell-level-toggle ${isOpen ? 'is-open' : 'is-closed'}"
                 data-spell-level="${escapeHtml(group.level)}"
                 aria-expanded="${isOpen ? 'true' : 'false'}"
@@ -5635,7 +6793,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       : '';
     const detailAction = selected
       ? `
-        <button
+        <button type="button"
           class="tm-detail-chat"
           data-spell-output-rowid="${escapeHtml(selected.rowId)}"
           data-spell-output-section="${escapeHtml(selected.section)}"
@@ -5647,26 +6805,19 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       : '';
     const detailBody = selected ? asMultilineHtml(selected.description) : '<span class="tm-detail-empty">Aucun sort.</span>';
 
-    return `
-      <div class="tm-hud-wrap tm-hud-wrap-split">
-        <div class="tm-hud-split-left">
-          <div class="tm-mod-title">Sorts</div>
-          ${filterToggle}
-          ${levelsHtml}
+    return hudSplitPanelHtml(
+      'Sorts',
+      `<div class="tm-mod-title">Sorts</div>${filterToggle}${levelsHtml}`,
+      `<div class="tm-detail-panel">
+        <div class="tm-detail-head">
+          <div class="tm-detail-title">${detailTitle}</div>
+          ${detailBadges}
         </div>
-        <div class="tm-hud-split-right">
-          <div class="tm-detail-panel">
-            <div class="tm-detail-head">
-              <div class="tm-detail-title">${detailTitle}</div>
-              ${detailBadges}
-            </div>
-            ${detailAction}
-            ${detailMeta}
-            <div class="tm-detail-body">${detailBody}</div>
-          </div>
-        </div>
-      </div>
-    `;
+        ${detailAction}
+        ${detailMeta}
+        <div class="tm-detail-body">${detailBody}</div>
+      </div>`
+    );
   }
 
 /* ================= BUILD ================= */
@@ -5730,55 +6881,100 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
 /* ================= ROOT ================= */
 
+  function hudIcon(name) {
+    return `<img src="${icon(name)}" alt="" draggable="false">`;
+  }
+
+  function hudToggle(section, iconName, label, options = null) {
+    const opts = options || {};
+    const safeSection = escapeHtml(section);
+    const safeLabel = escapeHtml(label);
+    const extraClass = String(opts.className || '').trim();
+    const className = `toggle${extraClass ? ` ${extraClass}` : ''}`;
+    const badge = String(opts.badgeHtml || '');
+
+    return `<div class="tm-toggle-anchor">
+      <button
+        type="button"
+        class="${className}"
+        data-sec="${safeSection}"
+        data-label="${safeLabel}"
+        aria-label="${safeLabel}"
+        aria-expanded="false">${hudIcon(iconName)}${badge}</button>
+    </div>`;
+  }
+
+  function hudTextToggle(section, label, text, options = null) {
+    const opts = options || {};
+    const safeSection = escapeHtml(section);
+    const safeLabel = escapeHtml(label);
+    const extraClass = String(opts.className || '').trim();
+    const className = `toggle${extraClass ? ` ${extraClass}` : ''}`;
+
+    return `<div class="tm-toggle-anchor">
+      <button
+        type="button"
+        class="${className}"
+        data-sec="${safeSection}"
+        data-label="${safeLabel}"
+        aria-label="${safeLabel}"
+        aria-expanded="false">${text}</button>
+    </div>`;
+  }
+
   const root = document.createElement('div');
   root.id = 'tm-root';
 
+  if (HUD_REACT_VIEW) {
+    HUD_REACT_VIEW.mountToolbar(root, {labels:LABELS,icons:Object.fromEntries(['Fiches','coins','initiative','Red_Heart_plus','Red_Heart_minus','Green_Heart_plus','Green_Heart_minus','Blue_Hearth_plus','Blue_Hearth_minus','advantage','normal','disadvantage','Skills','Saves','Attributs','Ressources','Capacity','Equipements','Fight','Spells','Mods'].map(name=>[name,icon(name)]))});
+  } else {
   root.innerHTML = `
-    <div id="tm-bar">
-      <div id="tm-left-tools">
-        <div class="toggle icon-only" data-sec="characters" data-label="Fiches">
-          <img src="${icon('Fiches')}">
-          <span class="tm-char-mode-badge" data-char-mode-badge>PJ</span>
-        </div>
-        <div class="toggle icon-only" data-sec="currency" data-label="Bourse">
-          <img src="${icon('coins')}">
-        </div>
-        <div class="toggle settings" data-sec="settings" data-label="Réglages">⚙️</div>
+    <div id="tm-bar" role="toolbar" aria-label="HUD Roll20">
+      <div id="tm-left-tools" role="group" aria-label="Fiche et réglages">
+        ${hudToggle('characters', 'Fiches', 'Fiches', {
+          className: 'icon-only',
+          badgeHtml: '<span class="tm-char-mode-badge" data-char-mode-badge>PJ</span>',
+        })}
+        ${hudToggle('currency', 'coins', 'Bourse', { className: 'icon-only' })}
+        ${hudTextToggle('settings', 'HUD SYNC : Initialisation', '⚙️', {
+          className: 'settings tm-sync-indicator tm-sync-sync',
+        }).replace('aria-label="HUD SYNC : Initialisation"', 'aria-label="Réglages du HUD"').replace(
+          'data-sec="settings"',
+          'data-sec="settings" data-sync-indicator data-sync-status="sync"'
+        )}
       </div>
       <div id="tm-roll-hp-wrap">
-        <div id="tm-selected-token-debug" data-selected-token-debug data-label="">
-          
-        </div>
-        <div id="tm-stats-grid" data-label="Combat, points de vie et modes">
+        <div id="tm-selected-token-debug" data-selected-token-debug data-label=""></div>
+        <div id="tm-stats-grid" role="group" aria-label="Combat, points de vie et modes" data-label="Combat, points de vie et modes">
           <div class="tm-stats-col" data-col="1">
-            <button class="hp-value" data-hp-value="max" data-label="HP Max : --">
+            <button type="button" class="hp-value" data-hp-value="max" data-label="HP Max : --" aria-label="HP Max">
               <span class="hp-number">--</span><span class="hp-caption">Max</span>
             </button>
             ${button('initiative')}
-            <button class="hp-value" data-vital-value="ca" data-label="CA : --">
+            <button type="button" class="hp-value" data-vital-value="ca" data-label="CA : --" aria-label="Classe d'armure">
               <span class="hp-number">--</span><span class="hp-caption">CA</span>
             </button>
           </div>
           <div class="tm-stats-col" data-col="2">
-            <button class="hp-value" data-hp-value="current" data-label="HP Current : --">
+            <button type="button" class="hp-value" data-hp-value="current" data-label="HP Current : --" aria-label="HP actuels">
               <span class="hp-number">--</span><span class="hp-caption">Current</span>
             </button>
-            <button class="hp-adjust hp-plus" data-hp-target="current" data-delta="1" data-label="+1 HP Current"><img src="${icon('Red_Heart_plus')}"></button>
-            <button class="hp-adjust hp-minus" data-hp-target="current" data-delta="-1" data-label="-1 HP Current"><img src="${icon('Red_Heart_minus')}"></button>
+            <button type="button" class="hp-adjust hp-plus" data-hp-target="current" data-delta="1" data-label="+1 HP Current" aria-label="Ajouter 1 HP">${hudIcon('Red_Heart_plus')}</button>
+            <button type="button" class="hp-adjust hp-minus" data-hp-target="current" data-delta="-1" data-label="-1 HP Current" aria-label="Retirer 1 HP">${hudIcon('Red_Heart_minus')}</button>
           </div>
           <div class="tm-stats-col" data-col="3">
-            <button class="hp-value" data-hp-value="temp" data-label="HP Temp : --">
+            <button type="button" class="hp-value" data-hp-value="temp" data-label="HP Temp : --" aria-label="HP temporaires">
               <span class="hp-number">--</span><span class="hp-caption">Temp</span>
             </button>
-            <button class="hp-adjust hp-plus" data-hp-target="temp" data-delta="1" data-label="+1 HP Temp"><img src="${icon('Green_Heart_plus')}"></button>
-            <button class="hp-adjust hp-minus" data-hp-target="temp" data-delta="-1" data-label="-1 HP Temp"><img src="${icon('Green_Heart_minus')}"></button>
+            <button type="button" class="hp-adjust hp-plus" data-hp-target="temp" data-delta="1" data-label="+1 HP Temp" aria-label="Ajouter 1 HP temporaire">${hudIcon('Green_Heart_plus')}</button>
+            <button type="button" class="hp-adjust hp-minus" data-hp-target="temp" data-delta="-1" data-label="-1 HP Temp" aria-label="Retirer 1 HP temporaire">${hudIcon('Green_Heart_minus')}</button>
           </div>
           <div class="tm-stats-col" data-col="4">
-            <button class="hp-value dv-value" data-vital-value="dv" data-cmd="dv" data-label="DV : --">
+            <button type="button" class="hp-value dv-value" data-vital-value="dv" data-cmd="dv" data-label="DV : --" aria-label="Dés de vie">
               <span class="hp-number">--</span><span class="hp-caption">DV</span>
             </button>
-            <button class="hp-adjust hp-plus" data-hp-target="dv" data-delta="1" data-label="+1 DV"><img src="${icon('Blue_Hearth_plus')}"></button>
-            <button class="hp-adjust hp-minus" data-hp-target="dv" data-delta="-1" data-label="-1 DV"><img src="${icon('Blue_Hearth_minus')}"></button>
+            <button type="button" class="hp-adjust hp-plus" data-hp-target="dv" data-delta="1" data-label="+1 DV" aria-label="Ajouter 1 dé de vie">${hudIcon('Blue_Hearth_plus')}</button>
+            <button type="button" class="hp-adjust hp-minus" data-hp-target="dv" data-delta="-1" data-label="-1 DV" aria-label="Retirer 1 dé de vie">${hudIcon('Blue_Hearth_minus')}</button>
           </div>
           <div class="tm-stats-col" data-col="5">
             ${button('death')}
@@ -5786,32 +6982,33 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
             ${button('rest_short')}
           </div>
           <div class="tm-stats-col" data-col="6">
-            <button class="mode-btn mode-adv" data-roll-mode="advantage" data-label="Mode avantage"><img src="${icon('advantage')}"></button>
-            <button class="mode-btn mode-normal" data-roll-mode="normal" data-label="Mode normal"><img src="${icon('normal')}"></button>
-            <button class="mode-btn mode-dis" data-roll-mode="disadvantage" data-label="Mode désavantage"><img src="${icon('disadvantage')}"></button>
+            <button type="button" class="mode-btn mode-adv" data-roll-mode="advantage" data-label="Mode avantage" aria-label="Mode avantage">${hudIcon('advantage')}</button>
+            <button type="button" class="mode-btn mode-normal" data-roll-mode="normal" data-label="Mode normal" aria-label="Mode normal">${hudIcon('normal')}</button>
+            <button type="button" class="mode-btn mode-dis" data-roll-mode="disadvantage" data-label="Mode désavantage" aria-label="Mode désavantage">${hudIcon('disadvantage')}</button>
           </div>
         </div>
       </div>
-      <div id="tm-right-big-wrap">
+      <div id="tm-right-big-wrap" role="group" aria-label="Actions de fiche">
         <div id="tm-left-col">
-          <div class="toggle" data-sec="skill" data-label="Compétences"><img src="${icon('Skills')}"></div>
-          <div class="toggle" data-sec="jds" data-label="Jet de Sauvegarde"><img src="${icon('Saves')}"></div>
-          <div class="toggle" data-sec="attr" data-label="Attribut"><img src="${icon('Attributs')}"></div>
+          ${hudToggle('skill', 'Skills', 'Compétences')}
+          ${hudToggle('jds', 'Saves', 'Jet de Sauvegarde')}
+          ${hudToggle('attr', 'Attributs', 'Attribut')}
         </div>
         <div id="tm-mid-col">
-          <div class="toggle" data-sec="resource" data-label="Ressources"><img src="${icon('Ressources')}"></div>
-          <div class="toggle" data-sec="traits" data-label="Capacité et dons Raciaux"><img src="${icon('Capacity')}"></div>
-          <div class="toggle" data-sec="equipment" data-label="Equipement"><img src="${icon('Equipements')}"></div>
+          ${hudToggle('resource', 'Ressources', 'Ressources')}
+          ${hudToggle('traits', 'Capacity', 'Capacité et dons Raciaux')}
+          ${hudToggle('equipment', 'Equipements', 'Equipement')}
         </div>
         <div id="tm-extra-col">
-          <div class="toggle" data-sec="combat" data-label="Combats"><img src="${icon('Fight')}"></div>
-          <div class="toggle" data-sec="spells" data-label="Sorts"><img src="${icon('Spells')}"></div>
-          <div class="toggle" data-sec="mods" data-label="Modificateurs Globaux"><img src="${icon('Mods')}"></div>
+          ${hudToggle('combat', 'Fight', 'Combats')}
+          ${hudToggle('spells', 'Spells', 'Sorts')}
+          ${hudToggle('mods', 'Mods', 'Modificateurs Globaux')}
         </div>
       </div>
       <div id="tm-popup-zone" data-label="Zone accordéon"></div>
     </div>
   `;
+  }
 
   document.body.appendChild(root);
   const popupHost = root.querySelector('#tm-popup-zone');
@@ -5825,6 +7022,20 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
   const style = document.createElement('style');
   style.innerHTML = `
+    #tm-root,
+    #tm-tooltip{
+      --tm-bg:#000;
+      --tm-panel-bg:rgba(0,0,0,0.92);
+      --tm-panel-bg-strong:rgba(0,0,0,0.95);
+      --tm-text:#fff;
+      --tm-text-muted:#aaa;
+      --tm-accent:#ffa500;
+      --tm-accent-border:rgba(255,165,0,0.65);
+      --tm-radius:8px;
+      --tm-radius-sm:6px;
+      --tm-radius-xs:5px;
+    }
+
     #tm-root{
       --tm-accordion-width:140px;
       --tm-popup-zone-width:calc(var(--tm-accordion-width) * 3);
@@ -5847,7 +7058,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     #tm-left-tools{
       display:flex;
       flex-direction:column;
-      gap:4px;
+      gap:var(--tm-cell-gap);
       align-self:flex-end;
     }
 
@@ -5862,21 +7073,31 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     #tm-extra-col{
       display:flex;
       flex-direction:column;
-      gap:4px;
+      gap:var(--tm-cell-gap);
       align-self:flex-end;
     }
 
+    #tm-root .tm-toggle-anchor{
+      position:relative;
+      width:var(--tm-main-toggle-width);
+      height:var(--tm-cell-size);
+      min-height:var(--tm-cell-size);
+    }
+
     #tm-root .toggle{
+      appearance:none;
+      -webkit-appearance:none;
+      font:inherit;
       position:relative;
       display:flex;align-items:center;gap:6px;
       width:var(--tm-main-toggle-width);
       height:var(--tm-cell-size);
       min-height:var(--tm-cell-size);
       justify-content:center;
-      background:#000;
-      border:1px solid orange;
-      border-radius:8px;
-      color:#fff;
+      background:var(--tm-bg);
+      border:1px solid var(--tm-accent);
+      border-radius:var(--tm-radius);
+      color:var(--tm-text);
       cursor:pointer;
       box-sizing:border-box;
       padding:0;
@@ -5940,11 +7161,35 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       box-sizing:border-box;
     }
 
+    #tm-root .settings.tm-sync-ok{
+      background:#0b6b35;
+      border-color:#35e071;
+      box-shadow:
+        0 0 12px rgba(35,224,113,0.75),
+        inset 0 0 0 1px rgba(182,255,211,0.38);
+    }
+
+    #tm-root .settings.tm-sync-sync{
+      background:#9b5a00;
+      border-color:#ffb02e;
+      box-shadow:
+        0 0 12px rgba(255,176,46,0.72),
+        inset 0 0 0 1px rgba(255,226,163,0.36);
+    }
+
+    #tm-root .settings.tm-sync-warn{
+      background:#8d1616;
+      border-color:#ff4b4b;
+      box-shadow:
+        0 0 12px rgba(255,75,75,0.76),
+        inset 0 0 0 1px rgba(255,172,172,0.38);
+    }
+
     #tm-roll-hp-wrap{
       display:flex;
       flex-direction:column;
       align-items:flex-start;
-      gap:4px;
+      gap:var(--tm-cell-gap);
     }
 
     #tm-selected-token-debug{
@@ -5953,10 +7198,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       height:22px;
       min-height:22px;
       border:1px solid rgba(185,185,185,0.85);
-      border-radius:6px;
+      border-radius:var(--tm-radius-sm);
       box-sizing:border-box;
       background:rgba(95,95,95,0.95);
-      color:#fff;
+      color:var(--tm-text);
       font-size:10px;
       font-weight:700;
       line-height:1;
@@ -5990,30 +7235,30 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     #tm-stats-grid{
       display:flex;
-      gap:4px;
+      gap:var(--tm-cell-gap);
       align-items:flex-start;
     }
 
     #tm-stats-grid .tm-stats-col{
       display:flex;
       flex-direction:column;
-      gap:4px;
+      gap:var(--tm-cell-gap);
     }
 
     #tm-stats-grid .tm-slot-empty{
-      width:40px;
-      height:40px;
+      width:var(--tm-cell-size);
+      height:var(--tm-cell-size);
     }
 
     #tm-stats-grid .hp-value,
     #tm-stats-grid .hp-adjust{
-      width:40px;
-      height:40px;
-      min-width:40px;
-      border:1px solid rgba(255,165,0,0.65);
-      border-radius:8px;
-      background:#000;
-      color:#fff;
+      width:var(--tm-cell-size);
+      height:var(--tm-cell-size);
+      min-width:var(--tm-cell-size);
+      border:1px solid var(--tm-accent-border);
+      border-radius:var(--tm-radius);
+      background:var(--tm-bg);
+      color:var(--tm-text);
       box-sizing:border-box;
       cursor:pointer;
     }
@@ -6051,12 +7296,12 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
 
     #tm-stats-grid .mode-btn{
-      width:40px;
-      height:40px;
-      min-width:40px;
+      width:var(--tm-cell-size);
+      height:var(--tm-cell-size);
+      min-width:var(--tm-cell-size);
       border:1px solid rgba(255,255,255,0.35);
-      border-radius:8px;
-      background:#000;
+      border-radius:var(--tm-radius);
+      background:var(--tm-bg);
       padding:0;
       cursor:pointer;
       box-sizing:border-box;
@@ -6106,7 +7351,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       transform:none;
       display:flex;
       flex-direction:column;
-      gap:4px;
+      gap:var(--tm-cell-gap);
       z-index:99999999;
     }
 
@@ -6180,9 +7425,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     .tm-hud-wrap{
       width:var(--tm-accordion-wide-width);
-      background:rgba(0,0,0,0.92);
-      border:1px solid rgba(255,165,0,0.65);
-      border-radius:8px;
+      background:var(--tm-panel-bg);
+      border:1px solid var(--tm-accent-border);
+      border-radius:var(--tm-radius);
       padding:6px;
       box-sizing:border-box;
       display:flex;
@@ -6261,7 +7506,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       justify-content:center;
       border:1px solid rgba(255,255,255,0.45);
       background:rgba(255,255,255,0.08);
-      color:#fff;
+      color:var(--tm-text);
       font-size:13px;
       font-weight:900;
       line-height:1;
@@ -6277,7 +7522,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     .tm-fold-toggle.is-closed .tm-fold-chevron{
       border-color:rgba(255,255,255,0.45);
       background:rgba(255,255,255,0.08);
-      color:#fff;
+      color:var(--tm-text);
     }
 
     .tm-fold-list{
@@ -6327,14 +7572,14 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
 
     .tm-char-active-name{
-      color:#fff;
+      color:var(--tm-text);
       font-weight:700;
     }
 
     .tm-char-search{
       display:flex;
       align-items:center;
-      gap:4px;
+      gap:var(--tm-cell-gap);
     }
 
     .tm-char-search-input{
@@ -6342,9 +7587,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       min-width:0;
       height:24px;
       border:1px solid rgba(120,193,255,0.65);
-      border-radius:6px;
-      background:#000;
-      color:#fff;
+      border-radius:var(--tm-radius-sm);
+      background:var(--tm-bg);
+      color:var(--tm-text);
       padding:0 7px;
       box-sizing:border-box;
       font-size:11px;
@@ -6365,7 +7610,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       height:24px;
       min-width:24px;
       min-height:24px;
-      border-radius:6px;
+      border-radius:var(--tm-radius-sm);
       border-color:rgba(120,193,255,0.75);
       color:#b9ddff;
       font-size:12px;
@@ -6509,6 +7754,14 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     #tm-root .tm-list-item.tm-trait-objet{ border-color:rgba(255,179,92,0.9); }
     #tm-root .tm-list-item.tm-trait-objet.is-active{ background:rgba(120,74,28,0.45); outline-color:rgba(255,201,136,0.85); }
 
+    #tm-root .tm-fold-toggle.tm-trait-npc,
+    #tm-root .tm-list-item.tm-trait-npc{ border-color:rgba(88,171,255,0.95); }
+    #tm-root .tm-list-item.tm-trait-npc.is-active{ background:rgba(35,84,137,0.46); outline-color:rgba(120,193,255,0.95); }
+
+    #tm-root .tm-fold-toggle.tm-trait-legendary,
+    #tm-root .tm-list-item.tm-trait-legendary{ border-color:rgba(255,214,120,0.98); }
+    #tm-root .tm-list-item.tm-trait-legendary.is-active{ background:rgba(137,98,35,0.52); outline-color:rgba(255,228,150,0.98); }
+
     #tm-root .tm-fold-toggle.tm-trait-autre,
     #tm-root .tm-list-item.tm-trait-autre{ border-color:rgba(185,185,185,0.8); }
     #tm-root .tm-list-item.tm-trait-autre.is-active{ background:rgba(86,86,86,0.42); outline-color:rgba(230,230,230,0.8); }
@@ -6521,11 +7774,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       background:rgba(10,10,10,0.75);
       display:flex;
       flex-direction:column;
-      gap:4px;
+      gap:var(--tm-cell-gap);
     }
 
     .tm-detail-title{
-      color:#fff;
+      color:var(--tm-text);
       font-size:12px;
       font-weight:700;
       line-height:1.2;
@@ -6555,7 +7808,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
 
     .tm-detail-empty{
-      color:#aaa;
+      color:var(--tm-text-muted);
       font-style:italic;
     }
 
@@ -6589,7 +7842,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     .tm-spell-level-head{
       display:flex;
       align-items:center;
-      gap:4px;
+      gap:var(--tm-cell-gap);
     }
 
     .tm-spell-level-toggle{
@@ -6600,7 +7853,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     .tm-spell-slot-wrap{
       display:flex;
       align-items:center;
-      gap:4px;
+      gap:var(--tm-cell-gap);
       flex:0 0 auto;
     }
 
@@ -6639,7 +7892,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     .tm-spell-row{
       display:flex;
       align-items:center;
-      gap:4px;
+      gap:var(--tm-cell-gap);
     }
 
     .tm-spell-mem{
@@ -6685,7 +7938,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     .tm-spell-badges{
       display:flex;
       align-items:center;
-      gap:4px;
+      gap:var(--tm-cell-gap);
       flex:0 0 auto;
     }
 
@@ -6700,7 +7953,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       display:inline-flex;
       align-items:center;
       justify-content:center;
-      color:#fff;
+      color:var(--tm-text);
       font-size:9px;
       font-weight:700;
       line-height:1;
@@ -6735,7 +7988,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       border-radius:7px;
       padding:3px 6px;
       background:rgba(0,0,0,0.35);
-      color:#fff;
+      color:var(--tm-text);
       font-size:11px;
       box-sizing:border-box;
     }
@@ -6762,7 +8015,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     .tm-currency-grid{
       display:flex;
       flex-direction:column;
-      gap:4px;
+      gap:var(--tm-cell-gap);
     }
 
     .tm-currency-row{
@@ -6770,7 +8023,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       grid-template-columns:24px 1fr;
       align-items:center;
       gap:6px;
-      color:#fff;
+      color:var(--tm-text);
       font-size:11px;
     }
 
@@ -6784,9 +8037,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       width:100%;
       height:24px;
       border:1px solid rgba(255,165,0,0.6);
-      border-radius:6px;
-      background:#000;
-      color:#fff;
+      border-radius:var(--tm-radius-sm);
+      background:var(--tm-bg);
+      color:var(--tm-text);
       padding:0 6px;
       box-sizing:border-box;
       font-size:11px;
@@ -6805,20 +8058,28 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
 
     #tm-root button{
-      background:#000;
-      border:1px solid orange;
-      border-radius:8px;
+      background:var(--tm-bg);
+      border:1px solid var(--tm-accent);
+      border-radius:var(--tm-radius);
       display:flex;align-items:center;justify-content:center;
-      color:#fff;
+      color:var(--tm-text);
       cursor:pointer;
       box-sizing:border-box;
     }
 
+    #tm-root button:focus-visible,
+    #tm-root input:focus-visible,
+    #tm-root select:focus-visible,
+    #tm-root textarea:focus-visible{
+      outline:2px solid #7ac7ff;
+      outline-offset:2px;
+    }
+
     #tm-root .tm-core-btn{
-      width:40px;
-      height:40px;
-      min-width:40px;
-      min-height:40px;
+      width:var(--tm-cell-size);
+      height:var(--tm-cell-size);
+      min-width:var(--tm-cell-size);
+      min-height:var(--tm-cell-size);
       padding:0;
     }
 
@@ -6831,9 +8092,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     #tm-root .txt{font-size:11px}
     #tm-stats-grid .rest-btn{
-      width:40px;
-      height:40px;
-      min-width:40px;
+      width:var(--tm-cell-size);
+      height:var(--tm-cell-size);
+      min-width:var(--tm-cell-size);
       box-sizing:border-box;
       font-size:8px;
       line-height:1.05;
@@ -6893,7 +8154,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       justify-content:center;
       background:rgba(0,0,0,0.9);
       border:1px solid rgba(255,165,0,0.6);
-      border-radius:8px;
+      border-radius:var(--tm-radius);
       color:#ddd;
       font-size:11px;
     }
@@ -6907,15 +8168,15 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     .tm-mod-cat{
       width:var(--tm-accordion-width);
-      background:rgba(0,0,0,0.92);
-      border:1px solid rgba(255,165,0,0.65);
-      border-radius:8px;
+      background:var(--tm-panel-bg);
+      border:1px solid var(--tm-accent-border);
+      border-radius:var(--tm-radius);
       padding:6px 6px 5px;
       box-sizing:border-box;
     }
 
     .tm-mod-title{
-      color:#fff;
+      color:var(--tm-text);
       font-size:10px;
       font-weight:700;
       margin-bottom:4px;
@@ -6929,9 +8190,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       min-height:20px;
       cursor:pointer;
       margin:2px 0;
-      color:#fff;
+      color:var(--tm-text);
       user-select:none;
-      border-radius:5px;
+      border-radius:var(--tm-radius-xs);
       padding:1px 2px;
     }
 
@@ -6967,7 +8228,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     .tm-mod-empty{
       font-size:10px;
-      color:#aaa;
+      color:var(--tm-text-muted);
       padding:2px 0;
     }
 
@@ -6975,11 +8236,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       display:grid;
       grid-template-columns:minmax(0,1fr) 44px 20px 20px;
       align-items:center;
-      gap:4px;
+      gap:var(--tm-cell-gap);
       min-height:22px;
-      color:#fff;
+      color:var(--tm-text);
       margin:2px 0;
-      border-radius:5px;
+      border-radius:var(--tm-radius-xs);
       padding:1px 2px;
     }
 
@@ -6988,7 +8249,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       white-space:nowrap;
       overflow:hidden;
       text-overflow:ellipsis;
-      color:#fff;
+      color:var(--tm-text);
     }
 
     .tm-resource-name.is-long{color:#ffb347 !important}
@@ -6997,7 +8258,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     .tm-resource-qty{
       font-size:10px;
       text-align:center;
-      color:#fff;
+      color:var(--tm-text);
       white-space:nowrap;
     }
 
@@ -7005,10 +8266,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       width:20px;
       height:20px;
       min-width:20px;
-      border:1px solid rgba(255,165,0,0.65);
-      border-radius:5px;
-      background:#000;
-      color:#fff;
+      border:1px solid var(--tm-accent-border);
+      border-radius:var(--tm-radius-xs);
+      background:var(--tm-bg);
+      color:var(--tm-text);
       font-size:13px;
       font-weight:700;
       line-height:1;
@@ -7021,10 +8282,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       top:0;
       transform:translate(-50%, -100%);
       padding:6px 10px;
-      border-radius:6px;
+      border-radius:var(--tm-radius-sm);
       border:1px solid rgba(255,165,0,0.7);
-      background:rgba(0,0,0,0.95);
-      color:#fff;
+      background:var(--tm-panel-bg-strong);
+      color:var(--tm-text);
       font-size:12px;
       white-space:nowrap;
       pointer-events:none;
@@ -7034,29 +8295,219 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
   `;
   document.head.appendChild(style);
+  constrainHudPosition(true);
 
 /* ================= POPUP ================= */
 
   function buildSettingsContent() {
     return `
       <div class="tm-settings-col">
-        <div class="tm-cell"><button class="tm-scale-btn" data-scale="up" data-label="Augmenter la taille">+</button></div>
-        <div class="tm-cell"><button class="tm-scale-btn" data-scale="down" data-label="Réduire la taille">-</button></div>
+        <div class="tm-cell"><button type="button" class="tm-scale-btn" data-scale="up" data-label="Augmenter la taille">+</button></div>
+        <div class="tm-cell"><button type="button" class="tm-scale-btn" data-scale="down" data-label="Réduire la taille">-</button></div>
         <div class="tm-cell">
-          <button
+          <button type="button"
             class="tm-scale-btn tm-move-btn"
             data-hud-drag-handle="1"
             data-label="Maintenir et glisser pour déplacer le HUD">⌖</button>
         </div>
+        <div class="tm-cell"><button type="button" class="tm-scale-btn" data-hud-reset="1" data-label="Réinitialiser la position (Ctrl+Alt+H)" aria-label="Réinitialiser la position">↺</button></div>
       </div>
     `;
   }
 
+  const POPUP_BUILDERS = Object.freeze({
+    combat: buildCombatContent,
+    resource: buildResourcesContent,
+    currency: buildCurrencyPanelContent,
+    characters: buildCharacterPickerContent,
+    mods: buildModsContent,
+    traits: buildTraitsContent,
+    equipment: buildEquipmentContent,
+    spells: buildSpellsContent,
+    settings: buildSettingsContent,
+  });
+
+  const POPUP_LABELS = Object.freeze({
+    attr: 'Attributs',
+    jds: 'Jets de sauvegarde',
+    skill: 'Compétences',
+    combat: 'Combat',
+    resource: 'Ressources',
+    currency: 'Bourse',
+    characters: 'Fiches',
+    mods: 'Modificateurs globaux',
+    traits: 'Capacités et dons',
+    equipment: 'Équipement',
+    spells: 'Sorts',
+    settings: 'Réglages du HUD',
+  });
+
+  function getPopupDomId(sec) {
+    return `tm-popup-${String(sec || 'panel').replace(/[^a-z0-9_-]+/gi, '-')}`;
+  }
+
+  function syncPopupToggleAccessibility() {
+    if (HUD_REACT_VIEW) {
+      HUD_REACT_VIEW.updateToolbar(root,{openSection:currentPopup?currentSection:null});
+      return;
+    }
+    if (!root) return;
+    root.querySelectorAll('.toggle[data-sec]').forEach((toggle) => {
+      const section = String(toggle.dataset.sec || '');
+      const expanded = Boolean(currentPopup && currentSection === section);
+      toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      if (expanded) {
+        toggle.setAttribute('aria-controls', getPopupDomId(section));
+      } else {
+        toggle.removeAttribute('aria-controls');
+      }
+    });
+  }
+
+  // React receives plain serializable presentation data only.
+  function getReactPanelModel(sec) {
+    switch (sec) {
+      case 'settings': return { kind: 'settings' };
+      case 'attr':
+      case 'jds':
+      case 'skill': {
+        const cols = sec === 'attr'
+          ? [['strength','dexterity','constitution'],['intelligence','wisdom','charisma']]
+          : sec === 'jds'
+          ? [['save_strength','save_dexterity','save_constitution'],['save_intelligence','save_wisdom','save_charisma']]
+          : Array.from({length:6}, (_, i) => [SKILLS[i],SKILLS[i+6],SKILLS[i+12]]);
+        const rows = [0,1,2].map(i => cols.map(col => ({ cmd: col[i], label: LABELS[col[i]], image: icon(col[i]) })));
+        return {kind:'commands',rows};
+      }
+      case 'combat': return {kind:'combat',actions:getCombatActions()};
+      case 'resource': {
+        const items=getResourcesState(); updateResourcePanelWidth(items);
+        return {kind:'resource',items};
+      }
+      case 'currency': {
+        const state=getCurrencyState();
+        return {kind:'currency',items:state.items,total:formatPoTotal(state.totalPo)};
+      }
+      case 'characters': {
+        const chars=getAvailableCharacters();
+        const active=getSelectedChar();
+        const query=String(CHARACTER_FILTER_QUERY||'').trimStart();
+        const token=normalizeSheetTypeToken(query);
+        const items=chars.filter(char=>!token||normalizeSheetTypeToken(getCharacterDisplayName(char)).includes(token)).map((char,index)=>({
+          id:getCharacterId(char),name:getCharacterDisplayName(char),...getCharacterSheetTypeUi(char),
+          index,active:getCharacterId(char)===getCharacterId(active)
+        })).reverse();
+        return {kind:'characters',total:chars.length,query,activeName:getCharacterDisplayName(active),activeType:getCharacterSheetTypeUi(active),items};
+      }
+      case 'equipment': return {kind:'equipment',...getEquipmentState()};
+      case 'mods': if (!isCurrentPlayerGm()) return {kind:'modifiers',categories:getGlobalModifiersState()};
+      // fall through: MJ uses the traits view
+      case 'traits': {
+        const state=getTraitsState();
+        return {kind:'traits',selected:state.selected,groups:state.groups.map(group=>({...group,className:traitSourceClass(group.source),open:Boolean(TRAIT_SOURCE_OPEN[group.source])}))};
+      }
+      case 'spells': {
+        const state=getSpellsState();
+        // getSpellsState already merges the explicitly owned sheet DOM flags.
+        return {kind:'spells',...state,levels:state.levels.map(group=>({...group,open:Boolean(SPELL_LEVEL_OPEN[group.level])}))};
+      }
+      default: throw new Error('Unsupported panel: '+sec);
+    }
+  }
+
+  function buildPopupContent(sec) {
+    if (sec === 'attr') {
+      return build([
+        [button('strength'), button('dexterity'), button('constitution')],
+        [button('intelligence'), button('wisdom'), button('charisma')],
+      ]);
+    }
+
+    if (sec === 'jds') {
+      return build([
+        [button('save_strength'), button('save_dexterity'), button('save_constitution')],
+        [button('save_intelligence'), button('save_wisdom'), button('save_charisma')],
+      ]);
+    }
+
+    if (sec === 'skill') {
+      return build([
+        [button(SKILLS[0]), button(SKILLS[6]), button(SKILLS[12])],
+        [button(SKILLS[1]), button(SKILLS[7]), button(SKILLS[13])],
+        [button(SKILLS[2]), button(SKILLS[8]), button(SKILLS[14])],
+        [button(SKILLS[3]), button(SKILLS[9]), button(SKILLS[15])],
+        [button(SKILLS[4]), button(SKILLS[10]), button(SKILLS[16])],
+        [button(SKILLS[5]), button(SKILLS[11]), button(SKILLS[17])],
+      ]);
+    }
+
+    const builder = POPUP_BUILDERS[sec];
+    return typeof builder === 'function' ? builder() : '';
+  }
+
+  function getPopupClassNames(sec) {
+    if (sec === 'settings') return ['tm-popup-settings'];
+    if (sec === 'characters') return ['is-wide', 'tm-popup-characters'];
+    if (sec === 'currency') return ['is-wide', 'tm-popup-currency'];
+    if (sec === 'spells' || sec === 'traits' || sec === 'equipment') {
+      return ['is-xwide', 'is-detail-right'];
+    }
+    if (sec === 'resource') return ['is-wide', 'tm-popup-resource'];
+    if (sec === 'mods' && isCurrentPlayerGm()) return ['is-xwide', 'is-detail-right'];
+    if (sec === 'combat' || sec === 'mods') return ['is-wide'];
+    return [];
+  }
+
+  function getPopupMountTarget(sec, toggleElement) {
+    if (HUD_REACT_VIEW) {
+      if (['settings','characters','currency'].includes(sec)) {
+        const host=root.querySelector('[data-hud-popup-host="'+sec+'"]');
+        if(!host) throw new Error('Missing React popup host: '+sec);
+        return host;
+      }
+      return popupHost || toggleElement;
+    }
+    if (sec === 'settings' || sec === 'characters' || sec === 'currency') {
+      return toggleElement.closest?.('.tm-toggle-anchor') || toggleElement.parentElement || toggleElement;
+    }
+    return popupHost || toggleElement;
+  }
+
   function closePopup() {
-    if (!currentPopup) return;
-    currentPopup.remove();
+    if (currentPopup) {
+      if (HUD_REACT_VIEW) HUD_REACT_VIEW.unmountPanel(currentPopup);
+      currentPopup.remove();
+    }
     currentPopup = null;
     currentSection = null;
+    CURRENT_POPUP_CHAR = null;
+    syncPopupToggleAccessibility();
+  }
+
+  function refreshOpenPopupContent(section = currentSection, options = null) {
+    if (!currentPopup || !currentSection || section !== currentSection) return false;
+
+    const opts = options || {};
+    const model = HUD_REACT_VIEW ? getReactPanelModel(currentSection) : null;
+    const content = HUD_REACT_VIEW ? null : buildPopupContent(currentSection);
+    CURRENT_POPUP_CHAR = getSelectedChar();
+    if (!HUD_REACT_VIEW && (!content || (!opts.force && currentPopup.innerHTML === content))) return false;
+
+    const scrollTop = currentPopup.scrollTop;
+    const scrollLeft = currentPopup.scrollLeft;
+    if (HUD_REACT_VIEW) {
+      if (!HUD_REACT_VIEW.renderPanel(currentPopup, currentSection, model, Boolean(opts.force))) return false;
+    } else {
+      currentPopup.innerHTML = content;
+    }
+
+    if (opts.preserveScroll !== false) {
+      currentPopup.scrollTop = scrollTop;
+      currentPopup.scrollLeft = scrollLeft;
+    }
+
+    pushHudDebugEvent('popup:refresh', { section: currentSection }, { dedupeMs: 500 });
+    return true;
   }
 
   function open(sec, el) {
@@ -7072,96 +8523,25 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     const popup = document.createElement('div');
     popup.className = 'tm-popup';
+    popup.id = getPopupDomId(sec);
+    popup.setAttribute('role', 'region');
+    popup.setAttribute('aria-label', POPUP_LABELS[sec] || String(sec || 'Panneau'));
+    if (!HUD_REACT_VIEW) popup.innerHTML = buildPopupContent(sec);
 
-    let content = '';
+    const popupClasses = getPopupClassNames(sec);
+    if (popupClasses.length) popup.classList.add(...popupClasses);
 
-    if (sec === 'attr') {
-      content = build([
-        [button('strength'), button('dexterity'), button('constitution')],
-        [button('intelligence'), button('wisdom'), button('charisma')],
-      ]);
-    }
-
-    if (sec === 'jds') {
-      content = build([
-        [button('save_strength'), button('save_dexterity'), button('save_constitution')],
-        [button('save_intelligence'), button('save_wisdom'), button('save_charisma')],
-      ]);
-    }
-
-    if (sec === 'skill') {
-      content = build([
-        [button(SKILLS[0]), button(SKILLS[6]), button(SKILLS[12])],
-        [button(SKILLS[1]), button(SKILLS[7]), button(SKILLS[13])],
-        [button(SKILLS[2]), button(SKILLS[8]), button(SKILLS[14])],
-        [button(SKILLS[3]), button(SKILLS[9]), button(SKILLS[15])],
-        [button(SKILLS[4]), button(SKILLS[10]), button(SKILLS[16])],
-        [button(SKILLS[5]), button(SKILLS[11]), button(SKILLS[17])],
-      ]);
-    }
-
-    if (sec === 'combat') {
-      content = buildCombatContent();
-    }
-
-    if (sec === 'resource') {
-      content = buildResourcesContent();
-    }
-
-    if (sec === 'currency') {
-      content = buildCurrencyPanelContent();
-    }
-
-    if (sec === 'characters') {
-      content = buildCharacterPickerContent();
-    }
-
-    if (sec === 'mods') {
-      content = buildGlobalModsContent();
-    }
-
-    if (sec === 'traits') {
-      content = buildTraitsContent();
-    }
-
-    if (sec === 'equipment') {
-      content = buildEquipmentContent();
-    }
-
-    if (sec === 'spells') {
-      content = buildSpellsContent();
-    }
-
-    if (sec === 'settings') {
-      content = buildSettingsContent();
-    }
-
-    popup.innerHTML = content;
-    if (sec === 'settings') {
-      popup.classList.add('tm-popup-settings');
-      el.appendChild(popup);
-    } else if (sec === 'characters') {
-      popup.classList.add('is-wide', 'tm-popup-characters');
-      el.appendChild(popup);
-    } else if (sec === 'currency') {
-      popup.classList.add('is-wide', 'tm-popup-currency');
-      el.appendChild(popup);
-    } else {
-      if (sec === 'spells' || sec === 'traits' || sec === 'equipment') {
-        popup.classList.add('is-xwide', 'is-detail-right');
-      } else if (sec === 'resource') {
-        popup.classList.add('is-wide', 'tm-popup-resource');
-      } else if (sec === 'combat' || sec === 'mods') {
-        popup.classList.add('is-wide');
-      }
-      (popupHost || el).appendChild(popup);
-    }
+    getPopupMountTarget(sec, el).appendChild(popup);
+    if (HUD_REACT_VIEW) HUD_REACT_VIEW.renderPanel(popup, sec, getReactPanelModel(sec));
 
     currentPopup = popup;
     currentSection = sec;
+    CURRENT_POPUP_CHAR = getSelectedChar();
+    syncPopupToggleAccessibility();
+    if (sec === 'settings') constrainHudPosition(true);
 
     if (sec === 'characters') {
-      requestAnimationFrame(() => {
+      hudFrame(() => {
         const searchInput = popup.querySelector('input[data-char-filter]');
         if (!searchInput) return;
         searchInput.focus();
@@ -7177,6 +8557,48 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     root.style.transform = `translate(calc(-50% + ${HUD_SHIFT_RIGHT_PERCENT}% + ${HUD_DRAG_X}px), ${HUD_DRAG_Y}px) scale(${SCALE})`;
   }
 
+  // BEGIN GENERATED: viewport.ts
+  "use strict";
+  function getHudViewportCorrection(bounds, width, height, margin = 4) {
+      const axis = (start, end, extent) => end - start > extent - 2 * margin
+          ? margin - start
+          : Math.max(margin - start, Math.min(0, extent - margin - end));
+      return {
+          dx: axis(bounds.left, bounds.right, width),
+          dy: axis(bounds.top, bounds.bottom, height),
+      };
+  }
+  // END GENERATED: viewport.ts
+
+  // Bounds use rendered CSS pixels, including the HUD scale and transform origin.
+  function constrainHudPosition(persist = false) {
+    const rect = root.getBoundingClientRect();
+    const settings = root.querySelector('.tm-popup-settings')?.getBoundingClientRect();
+    const left = Math.min(rect.left, settings?.left ?? rect.left);
+    const top = Math.min(rect.top, settings?.top ?? rect.top);
+    const right = Math.max(rect.right, settings?.right ?? rect.right);
+    const bottom = Math.max(rect.bottom, settings?.bottom ?? rect.bottom);
+    const width = document.documentElement.clientWidth;
+    const height = document.documentElement.clientHeight;
+    if (!width || !height || !rect.width || !rect.height) return;
+    const margin = 4;
+    const { dx, dy } = getHudViewportCorrection({ left, top, right, bottom }, width, height, margin);
+    if (dx || dy) {
+      HUD_DRAG_X += dx;
+      HUD_DRAG_Y += dy;
+      applyHudTransform();
+    }
+    if (persist) persistHudTransform();
+  }
+
+  function resetHudPosition() {
+    stopHudDrag();
+    HUD_DRAG_X = 0;
+    HUD_DRAG_Y = 0;
+    applyHudTransform();
+    constrainHudPosition(true);
+  }
+
   function persistHudTransform() {
     localStorage.setItem('tm_hud_scale', String(SCALE));
     localStorage.setItem('tm_hud_drag_x', String(HUD_DRAG_X));
@@ -7186,7 +8608,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function updateScale(delta) {
     SCALE = Math.max(0.6, Math.min(1.6, SCALE + delta));
     applyHudTransform();
-    persistHudTransform();
+    constrainHudPosition(true);
   }
 
   function startHudDrag(event, handle) {
@@ -7217,6 +8639,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     HUD_DRAG_X = HUD_DRAG_STATE.originX + dx;
     HUD_DRAG_Y = HUD_DRAG_STATE.originY + dy;
     applyHudTransform();
+    constrainHudPosition();
   }
 
   function stopHudDrag(event = null) {
@@ -7230,19 +8653,32 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function showTooltip(label, x, y) {
-    tooltip.textContent = label;
-    tooltip.style.left = `${x}px`;
-    tooltip.style.top = `${y - TOOLTIP_OFFSET_Y}px`;
-    tooltip.style.opacity = '1';
+    TOOLTIP_PENDING = { label, x, y };
+    if (TOOLTIP_RAF) return;
+
+    TOOLTIP_RAF = hudFrame(() => {
+      TOOLTIP_RAF = null;
+      const pending = TOOLTIP_PENDING;
+      if (!pending) return;
+      tooltip.textContent = pending.label;
+      tooltip.style.left = `${pending.x}px`;
+      tooltip.style.top = `${pending.y - TOOLTIP_OFFSET_Y}px`;
+      tooltip.style.opacity = '1';
+    });
   }
 
   function hideTooltip() {
+    TOOLTIP_PENDING = null;
+    if (TOOLTIP_RAF) {
+      hudCancelFrame(TOOLTIP_RAF);
+      TOOLTIP_RAF = null;
+    }
     tooltip.style.opacity = '0';
   }
 
 /* ================= EVENTS ================= */
 
-  root.addEventListener('pointerdown', (e) => {
+  listenHud(root, 'pointerdown', (e) => {
     const handle = e.target.closest('button[data-hud-drag-handle]');
     if (!handle || !root.contains(handle)) return;
     e.preventDefault();
@@ -7250,24 +8686,42 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     startHudDrag(e, handle);
   });
 
-  window.addEventListener('pointermove', (e) => {
+  listenHud(window, 'pointermove', (e) => {
     moveHudDrag(e);
   });
 
-  window.addEventListener('pointerup', (e) => {
+  listenHud(window, 'pointerup', (e) => {
     stopHudDrag(e);
   });
 
-  window.addEventListener('mouseup', () => {
+  listenHud(window, 'mouseup', () => {
     if (!isCurrentPlayerGm()) return;
-    scheduleMjTokenSync(40, 4);
+    scheduleMjTokenSyncBurst('Synchronisation token');
   });
 
-  window.addEventListener('pointercancel', (e) => {
+  listenHud(window, 'pointercancel', (e) => {
     stopHudDrag(e);
   });
+
+  listenHud(window, 'resize', () => {
+    stopHudDrag();
+    constrainHudPosition(true);
+  });
+  listenHud(window, 'blur', () => stopHudDrag());
+  listenHud(window, 'keydown', (event) => {
+    if (event.ctrlKey && event.altKey && !event.metaKey && !event.shiftKey && event.code === 'KeyH') {
+      event.preventDefault();
+      event.stopPropagation();
+      resetHudPosition();
+    }
+  }, true);
 
   function applyLeftCtrlEasterEggTooltips(enabled) {
+    if (HUD_REACT_VIEW) {
+      HUD_REACT_VIEW.updateToolbar(root,{easterEgg:enabled});
+      hideTooltip();
+      return;
+    }
     if (!root) return;
 
     const setLabel = (selector, easterLabel) => {
@@ -7294,24 +8748,45 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     hideTooltip();
   }
 
-  window.addEventListener('keydown', (e) => {
+  listenHud(window, 'keydown', (e) => {
     if (e.code !== 'ControlLeft') return;
     applyLeftCtrlEasterEggTooltips(true);
   });
 
-  window.addEventListener('keyup', (e) => {
+  listenHud(window, 'keyup', (e) => {
     if (e.code !== 'ControlLeft') return;
     applyLeftCtrlEasterEggTooltips(false);
   });
 
-  window.addEventListener('blur', () => {
+  listenHud(window, 'blur', () => {
     applyLeftCtrlEasterEggTooltips(false);
   });
 
-  root.addEventListener('click', (e) => {
+  function rejectStalePopupAction(event) {
+    if (!currentPopup || !currentPopup.contains(event.target) || currentSection === 'settings' || currentSection === 'characters') return false;
+    if (CURRENT_POPUP_CHAR === getSelectedChar()) return false;
+    event.preventDefault();
+    refreshOpenPopupContent(currentSection, { force: true });
+    setHudSyncStatus('warn', 'Cible modifiee : verifier le panneau avant action');
+    return true;
+  }
+
+  listenHud(root, 'click', (e) => {
+    if (rejectStalePopupAction(e)) return;
     const btn = e.target.closest('button');
     if (btn && root.contains(btn)) {
+      if (btn.matches('.toggle[data-sec]')) {
+        if (btn.classList.contains('is-disabled') || btn.dataset.toggleDisabled === '1') return;
+        open(btn.dataset.sec, btn);
+        return;
+      }
+
       if (btn.dataset.hudDragHandle) {
+        return;
+      }
+
+      if (btn.dataset.hudReset) {
+        resetHudPosition();
         return;
       }
 
@@ -7323,7 +8798,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         CHARACTER_FILTER_QUERY = '';
         localStorage.removeItem('tm_character_filter');
         if (currentSection === 'characters' && currentPopup) {
-          currentPopup.innerHTML = buildCharacterPickerContent();
+          refreshOpenPopupContent('characters', { force: true });
           const searchInput = currentPopup.querySelector('input[data-char-filter]');
           if (searchInput) searchInput.focus();
         }
@@ -7369,7 +8844,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         const key = btn.dataset.traitSource;
         TRAIT_SOURCE_OPEN[key] = !TRAIT_SOURCE_OPEN[key];
         if (currentSection === 'traits' && currentPopup) {
-          currentPopup.innerHTML = buildTraitsContent();
+          refreshOpenPopupContent('traits', { force: true });
+        } else if (currentSection === 'mods' && currentPopup) {
+          refreshOpenPopupContent('mods', { force: true });
         }
         return;
       }
@@ -7377,7 +8854,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (btn.dataset.traitItem) {
         SELECTED_TRAIT_KEY = btn.dataset.traitItem;
         if (currentSection === 'traits' && currentPopup) {
-          currentPopup.innerHTML = buildTraitsContent();
+          refreshOpenPopupContent('traits', { force: true });
+        } else if (currentSection === 'mods' && currentPopup) {
+          refreshOpenPopupContent('mods', { force: true });
         }
         return;
       }
@@ -7386,7 +8865,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         const key = btn.dataset.equipCategory;
         SELECTED_EQUIPMENT_CATEGORY = key;
         if (currentSection === 'equipment' && currentPopup) {
-          currentPopup.innerHTML = buildEquipmentContent();
+          refreshOpenPopupContent('equipment', { force: true });
         }
         return;
       }
@@ -7395,7 +8874,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         const level = btn.dataset.spellLevel;
         SPELL_LEVEL_OPEN[level] = !SPELL_LEVEL_OPEN[level];
         if (currentSection === 'spells' && currentPopup) {
-          currentPopup.innerHTML = buildSpellsContent();
+          refreshOpenPopupContent('spells', { force: true });
         }
         return;
       }
@@ -7404,7 +8883,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         SPELL_SHOW_ALL = !SPELL_SHOW_ALL;
         localStorage.setItem('tm_spell_show_all', SPELL_SHOW_ALL ? '1' : '0');
         if (currentSection === 'spells' && currentPopup) {
-          currentPopup.innerHTML = buildSpellsContent();
+          refreshOpenPopupContent('spells', { force: true });
         }
         return;
       }
@@ -7426,7 +8905,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (btn.dataset.spellItem) {
         SELECTED_SPELL_KEY = btn.dataset.spellItem;
         if (currentSection === 'spells' && currentPopup) {
-          currentPopup.innerHTML = buildSpellsContent();
+          refreshOpenPopupContent('spells', { force: true });
         }
         return;
       }
@@ -7439,7 +8918,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         triggerTraitRollFromSheet(
           btn.dataset.traitRowid,
           btn.dataset.traitRollattr || '',
-          btn.dataset.traitName || ''
+          btn.dataset.traitName || '',
+          btn.dataset.traitSection || 'repeating_traits',
+          btn.dataset.traitRollaction || ''
         );
         return;
       }
@@ -7468,7 +8949,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     open(toggle.dataset.sec, toggle);
   });
 
-  root.addEventListener('input', (e) => {
+  listenHud(root, 'input', (e) => {
     const searchInput = e.target.closest('input[data-char-filter]');
     if (!searchInput || !root.contains(searchInput)) return;
 
@@ -7482,7 +8963,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
 
     if (currentSection === 'characters' && currentPopup) {
-      currentPopup.innerHTML = buildCharacterPickerContent();
+      refreshOpenPopupContent('characters', { force: true });
       const nextInput = currentPopup.querySelector('input[data-char-filter]');
       if (nextInput) {
         nextInput.focus();
@@ -7494,7 +8975,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
   });
 
-  root.addEventListener('change', (e) => {
+  listenHud(root, 'change', (e) => {
+    if (rejectStalePopupAction(e)) return;
     const spellMemInput = e.target.closest('input[type="checkbox"][data-spell-mem-rowid]');
     if (spellMemInput && root.contains(spellMemInput)) {
       setSpellMemorized(
@@ -7503,7 +8985,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         spellMemInput.checked
       );
       if (currentSection === 'spells' && currentPopup) {
-        currentPopup.innerHTML = buildSpellsContent();
+        refreshOpenPopupContent('spells', { force: true });
       }
       return;
     }
@@ -7514,12 +8996,18 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (char) {
         const attrName = String(equipInput.dataset.equipAttr || '').trim();
         const checked = Boolean(equipInput.checked);
-        const nextValue = checked ? '1' : '0';
+        const repeatingMatch = attrName.match(/^repeating_inventory_([^_]+)_(.+)$/i);
+        const checkedValue = repeatingMatch
+          ? readSheetCheckboxOnValue('repeating_inventory', repeatingMatch[1], repeatingMatch[2])
+          : '1';
+        const nextValue = checked ? checkedValue : '0';
         let syncedThroughSheetUi = false;
+        setHudSyncStatus('sync', 'Synchronisation equipement');
+        pushHudDebugEvent('equipment:toggle', { attrName, checked, checkedValue, nextValue }, { dedupeMs: 0 });
+        setEquipmentPendingState(char, attrName, checked);
 
         syncedThroughSheetUi = setSheetCheckboxByAttrName(attrName, checked);
 
-        const repeatingMatch = attrName.match(/^repeating_inventory_([^_]+)_(.+)$/i);
         if (repeatingMatch && !syncedThroughSheetUi) {
           syncedThroughSheetUi = setSheetRepeatingCheckbox(
             'repeating_inventory',
@@ -7533,23 +9021,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
           setSheetInputValueByAttrName(attrName, nextValue);
         }
 
-        setCharAttrValue(char, attrName, nextValue);
-        recomputeInventoryWeightTotal(char);
-
-        // Some sheet recalcs are asynchronous after UI checkbox changes.
-        // Nudge common inventory sheetworkers if they exist.
-        setTimeout(() => {
-          invokeSheetFunction('update_inventory');
-          invokeSheetFunction('update_inventory_totals');
-          invokeSheetFunction('update_inventory_total');
-          invokeSheetFunction('update_weight');
-          invokeSheetFunction('update_encumbrance');
-          invokeSheetFunction('update_load');
-          invokeSheetFunction('update_carried_weight');
-          invokeSheetFunction('update_carry_weight');
-          invokeSheetFunction('update_equipment');
-          recomputeInventoryWeightTotal(char);
-        }, 90);
+        scheduleEquipmentSyncAfterChange(char, attrName, checked, {
+          nativeSheetSynced: syncedThroughSheetUi,
+          checkedValue,
+        });
       }
       return;
     }
@@ -7567,7 +9042,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     );
   });
 
-  root.addEventListener('keydown', (e) => {
+  listenHud(root, 'keydown', (e) => {
     const input = e.target.closest('input[data-currency-attr]');
     if (!input || !root.contains(input)) return;
     if (e.key !== 'Enter') return;
@@ -7576,13 +9051,13 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     input.blur();
   });
 
-  root.addEventListener('focusout', (e) => {
+  listenHud(root, 'focusout', (e) => {
     const input = e.target.closest('input[data-currency-attr]');
     if (!input || !root.contains(input)) return;
     commitCurrencyInput(input);
   });
 
-  root.addEventListener('mousemove', (e) => {
+  listenHud(root, 'mousemove', (e) => {
     const target = e.target.closest('[data-label]');
     if (!target || !root.contains(target)) {
       hideTooltip();
@@ -7592,15 +9067,18 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     showTooltip(target.dataset.label, e.clientX, e.clientY);
   });
 
-  root.addEventListener('mouseleave', hideTooltip);
+  listenHud(root, 'mouseleave', hideTooltip);
 
 /* ================= INIT ================= */
 
   bindMjCanvasSelectionSync();
   bindTokenEditorSelectionSync();
+  bindMjFastDomSelectionSync();
+  installHudDebugApi();
+  pushHudDebugEvent('hud:init', { mode: isCurrentPlayerGm() ? 'MJ' : 'PJ' }, { dedupeMs: 0 });
 
   if (isCurrentPlayerGm()) {
-    scheduleMjTokenSync(40, 4);
+    scheduleMjTokenSyncBurst('Synchronisation token');
   }
 
   prefetchAvailableCharacterAttributes();
@@ -7612,15 +9090,66 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   syncGlobalMasterFlags();
   recomputeGlobalModifierDerivedAttrs();
   setRollMode(detectRollMode(), false);
-  setTimeout(syncRollModeFromSheet, 1000);
-  setInterval(() => {
+  // Observe sheet-side changes even when the user never interacts with the HUD.
+  // Read only: never write the observed mode back to Roll20.
+  function pollHudRollMode() {
+    try {
+      if (!document.hidden && !isCurrentPlayerGm()) syncRollModeFromSheet();
+    } finally {
+      hudLater(pollHudRollMode, HUD_ROLL_MODE_POLL_MS);
+    }
+  }
+  hudLater(pollHudRollMode, HUD_ROLL_MODE_POLL_MS);
+  function runHudMaintenanceTick() {
+    bindMjCanvasSelectionSync();
     bindTokenEditorSelectionSync();
-    const switchedByMjToken = syncHudCharacterFromSelectedToken();
+    bindMjFastDomSelectionSync();
+
+    const switchedByMjToken = isCurrentPlayerGm() ? syncHudCharacterFromSelectedToken() : false;
     if (switchedByMjToken) return;
-    prefetchAvailableCharacterAttributes();
+
+    if (isCurrentPlayerGm()) {
+      prefetchAvailableCharacterAttributes();
+    } else {
+      prefetchCharacterAttributes(getSelectedChar());
+    }
+
     updateCharacterSwitchButton();
     renderHpState();
-    syncGlobalMasterFlags();
-    recomputeGlobalModifierDerivedAttrs();
-  }, 2000);
+
+    if (currentSection === 'mods') {
+      syncGlobalMasterFlags();
+      recomputeGlobalModifierDerivedAttrs();
+    }
+
+    updateHudSyncIndicator();
+  }
+
+  HUD_MAINTENANCE_TIMER = window.setInterval(runHudMaintenanceTick, HUD_MAINTENANCE_INTERVAL_MS);
+
+  function disposeHud() {
+    if (HUD_DISPOSED) return;
+    HUD_DISPOSED = true;
+    HUD_ABORT.abort();
+    window.clearInterval(HUD_MAINTENANCE_TIMER);
+    clearEquipmentSync();
+    clearMjTokenSyncBurst();
+    for (const id of HUD_TIMERS) window.clearTimeout(id);
+    HUD_TIMERS.clear();
+    for (const id of HUD_FRAMES) window.cancelAnimationFrame(id);
+    HUD_FRAMES.clear();
+    PREFETCH_PENDING_CHAR_IDS.clear();
+    PREFETCH_CALLBACKS_BY_CHAR_ID.clear();
+    for (const cleanup of HUD_CLEANUPS.splice(0)) {
+      try { cleanup(); } catch (_error) {}
+    }
+    closePopup();
+    if (HUD_REACT_VIEW) HUD_REACT_VIEW.unmountToolbar(root);
+    root.remove();
+    tooltip.remove();
+    style.remove();
+    if (window.__ROLL20_HUD_DEBUG__?.dispose === disposeHud) delete window.__ROLL20_HUD_DEBUG__;
+  }
+
+  listenHud(window, 'pagehide', event => { if (!event.persisted) disposeHud(); });
 })();

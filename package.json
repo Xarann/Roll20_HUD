@@ -1,0 +1,21 @@
+{
+  "name": "roll20-hud",
+  "version": "8.21.0",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/build.mjs --check && node --check roll20_hud.user.js",
+    "test": "npm run check && node --test tests/*.test.mjs",
+    "build:react": "tsc -p tsconfig.react.json && node scripts/build-react.mjs && node --check dist/roll20-hud-react.user.js"
+  },
+  "devDependencies": {
+    "typescript": "5.8.3",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "vite": "8.4.0"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}
