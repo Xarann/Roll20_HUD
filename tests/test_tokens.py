@@ -113,18 +113,18 @@ def run(browser):
     print('PASS exact ID outside active page does not authorize token write')
     page.close()
 
-    page, errors = setup(browser)
+    page, errors = fixture(browser, False)
+    hp(page, 8)
     click(page, '[data-sec=resource]')
     page.evaluate("""() => {
-        fixture.second = fixture.model({id:'token2',type:'graphic',represents:'b',bar3_value:'6'});
-        fixture.selection = [fixture.second];
+        fixture.a.set('controlledby','other');
         document.querySelector('[data-resource-attr=class_resource][data-resource-delta="1"]').click();
     }""")
-    assert attr(page,'n','class_resource') == '2' and attr(page,'b','class_resource') == '2'
+    assert attr(page,'a','class_resource') == '2' and attr(page,'b','class_resource') == '2'
     click(page, '[data-resource-attr=class_resource][data-resource-delta="1"]')
-    assert attr(page,'n','class_resource') == '2' and attr(page,'b','class_resource') == '3'
+    assert attr(page,'a','class_resource') == '2' and attr(page,'b','class_resource') == '3'
     assert not errors, errors
-    print('PASS stale resource panel refuses first action after token switch')
+    print('PASS stale PJ resource panel refuses first action after access change')
     page.close()
 
     page, errors = setup(browser)
