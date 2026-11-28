@@ -82,3 +82,7 @@ The toolbar now renders changing vital values, active roll mode, role, confirmed
 The UI adapter is now an explicit optional dependency in the source controller. The React build no longer patches eight legacy function bodies or slices the toolbar markup out of the source; it injects the bundled view adapter at one marker and sets separate userscript metadata. The compatibility build uses the same source with a null view adapter. The CI also records comparable popup-open timings and DOM sizes from a populated offline fixture and verifies byte-identical rebuilds with SHA-256. These measurements are descriptive rather than real-game performance guarantees.
 
 The final static review corrects the fallback popup host identifier and adds three pure view-state tests for independent initial state, no-op identity and immutable updates.
+
+## Alpha.6 — bidirectional roll mode
+
+Real campaign feedback: HUD-to-sheet worked, but sheet-to-HUD did not. The previous controller only synchronized at startup, refresh and after HUD actions. A lifecycle-managed 500 ms read-only polling loop now observes the active PJ model and explicitly owned sheet controls, without writing the observed value back. Numeric zero is preserved, unchecked radios cannot inherit selected state from a parent, and conflicting DOM signals fall back to attributes. Tests exercise delayed external changes, all three modes, ownership and character switching. Real campaign retest is still required.

@@ -34,9 +34,9 @@ function replaceOnce(from, to) {
 }
 replaceOnce('// @name         Roll20 HUD Next (Full)', '// @name         Roll20 HUD Next (React alpha)');
 replaceOnce('// @namespace    http://tampermonkey.net/', '// @namespace    http://tampermonkey.net/roll20-hud-react-alpha');
-replaceOnce('// @version      8.21', '// @version      9.0.0-alpha.5');
+replaceOnce('// @version      8.21', '// @version      9.0.0-alpha.6');
 if (source.split("version: '8.21'").length !== 3) throw new Error('Unexpected debug version count');
-source = source.replaceAll("version: '8.21'", "version: '9.0.0-alpha.5'");
+source = source.replaceAll("version: '8.21'", "version: '9.0.0-alpha.6'");
 const licenses = ['react', 'react-dom', 'scheduler'].map(name =>
   '/* ' + name + '\n' + readFileSync(join(root, 'node_modules', name, 'LICENSE'), 'utf8').replaceAll('*/', '* /') + '\n*/'
 ).join('\n');

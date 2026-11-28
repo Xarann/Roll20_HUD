@@ -172,6 +172,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   let HUD_SYNC_STATUS = 'sync';
   let HUD_SYNC_REASON = 'Initialisation';
   const HUD_MAINTENANCE_INTERVAL_MS = 8000;
+  const HUD_ROLL_MODE_POLL_MS = 500;
   const MJ_TOKEN_SYNC_FAST_DELAYS_MS = [0, 50, 120, 260, 520, 1000, 1700];
   const MJ_TOKEN_SYNC_BURST_DEDUPE_MS = 140;
   const REPEATING_SECTION_CACHE_TTL_MS = 1200;
@@ -2906,7 +2907,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 /* ================= ROLL MODE ================= */
 
   function normalizeRollMode(raw) {
-    const value = String(raw || '').toLowerCase().trim();
+    const value = String(raw ?? '').toLowerCase().trim();
     if (!value) return null;
 
     if (value === 'disadvantage' || value === 'dis' || value === '-1') {
@@ -2962,6 +2963,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
   function isToggleSelected(el) {
     if (!el) return false;
+    if (isInputNode(el) && ['radio', 'checkbox'].includes(String(el.type).toLowerCase())) return el.checked;
     if (el.checked) return true;
     if (el.getAttribute('aria-checked') === 'true') return true;
     if (el.classList.contains('active') || el.classList.contains('checked')) return true;
@@ -2971,14 +2973,16 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function detectRollModeFromSheetDom() {
-    const toggles = Array.from(queryAllSheetDocuments('[name="attr_advantagetoggle"]'));
+    const owner = getCharacterId(getSelectedChar());
+    const toggles = roll20OwnedSheetNodes(getSheetDocuments(), '[name="attr_advantagetoggle"]', owner);
     if (!toggles.length) return null;
+    const modes = new Set();
 
     for (const el of toggles) {
       if (!isToggleSelected(el)) continue;
 
       const classMode = modeFromToggleClass(el);
-      if (classMode) return classMode;
+      if (classMode) { modes.add(classMode); continue; }
 
       const selectedValueMode = normalizeRollMode(
         el.value ||
@@ -2986,10 +2990,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
           el.getAttribute('data-value') ||
           el.getAttribute('data-state')
       );
-      if (selectedValueMode) return selectedValueMode;
+      if (selectedValueMode) modes.add(selectedValueMode);
     }
 
-    return null;
+    // Conflicting controls cannot establish a unique mode; use model fallback.
+    return modes.size === 1 ? [...modes][0] : null;
   }
 
   function detectRollModeFromCharacterAttr() {
@@ -2998,11 +3003,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const advAttr = attrs.find((a) => a.get('name') === 'advantagetoggle');
     const rtypeAttr = attrs.find((a) => a.get('name') === 'rtype');
 
-    const advValue = advAttr ? String(advAttr.get('current') || '') : '';
-    const rtypeValue = rtypeAttr ? String(rtypeAttr.get('current') || '') : '';
+    const advValue = advAttr ? String(advAttr.get('current') ?? '') : '';
+    const rtypeValue = rtypeAttr ? String(rtypeAttr.get('current') ?? '') : '';
 
     if (rtypeValue.includes('@{advantagetoggle}')) {
-      return normalizeRollMode(advValue) || 'normal';
+      return normalizeRollMode(advValue);
     }
 
     return normalizeRollMode(rtypeValue) || normalizeRollMode(advValue);
@@ -3092,6 +3097,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function syncRollModeFromSheet() {
+    if (HUD_DISPOSED || !getSelectedChar()) return;
     const detected = detectRollModeFromSheetDom() || detectRollModeFromCharacterAttr();
     if (!detected) return;
     if (detected !== ROLL_MODE) {
@@ -9084,7 +9090,16 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   syncGlobalMasterFlags();
   recomputeGlobalModifierDerivedAttrs();
   setRollMode(detectRollMode(), false);
-  hudLater(syncRollModeFromSheet, 1000);
+  // Observe sheet-side changes even when the user never interacts with the HUD.
+  // Read only: never write the observed mode back to Roll20.
+  function pollHudRollMode() {
+    try {
+      if (!document.hidden && !isCurrentPlayerGm()) syncRollModeFromSheet();
+    } finally {
+      hudLater(pollHudRollMode, HUD_ROLL_MODE_POLL_MS);
+    }
+  }
+  hudLater(pollHudRollMode, HUD_ROLL_MODE_POLL_MS);
   function runHudMaintenanceTick() {
     bindMjCanvasSelectionSync();
     bindTokenEditorSelectionSync();
