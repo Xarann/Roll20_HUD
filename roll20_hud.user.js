@@ -18,6 +18,44 @@
 
 (function () {
   'use strict';
+  // Prevent competing instances (including stable + alpha) in one editor.
+  if (document.getElementById('tm-root')) return;
+  let HUD_DISPOSED = false;
+  const HUD_ABORT = new AbortController();
+  const HUD_TIMERS = new Set();
+  const HUD_FRAMES = new Set();
+  const HUD_CLEANUPS = [];
+  let HUD_MAINTENANCE_TIMER = null;
+
+  function hudLater(callback, delay) {
+    if (HUD_DISPOSED) return null;
+    const id = window.setTimeout(() => {
+      HUD_TIMERS.delete(id);
+      if (!HUD_DISPOSED) callback();
+    }, delay);
+    HUD_TIMERS.add(id);
+    return id;
+  }
+  function hudCancelTimer(id) {
+    window.clearTimeout(id);
+    HUD_TIMERS.delete(id);
+  }
+  function hudFrame(callback) {
+    if (HUD_DISPOSED) return null;
+    const id = window.requestAnimationFrame(() => {
+      HUD_FRAMES.delete(id);
+      if (!HUD_DISPOSED) callback();
+    });
+    HUD_FRAMES.add(id);
+    return id;
+  }
+  function hudCancelFrame(id) {
+    window.cancelAnimationFrame(id);
+    HUD_FRAMES.delete(id);
+  }
+  function listenHud(target, name, handler, options = false) {
+    target.addEventListener(name, handler, { ...(typeof options === 'boolean' ? { capture:options } : options), signal:HUD_ABORT.signal });
+  }
 
 /* ================= STATE ================= */
 
@@ -1339,7 +1377,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function clearMjTokenSyncBurst() {
     MJ_TOKEN_SYNC_BURST_TIMERS.forEach((timerId) => {
       try {
-        clearTimeout(timerId);
+        hudCancelTimer(timerId);
       } catch (_error) {}
     });
     MJ_TOKEN_SYNC_BURST_TIMERS = [];
@@ -1361,7 +1399,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     pushHudDebugEvent('token-burst:start', { reason, delays: MJ_TOKEN_SYNC_FAST_DELAYS_MS });
 
     MJ_TOKEN_SYNC_FAST_DELAYS_MS.forEach((delay, index) => {
-      const timerId = setTimeout(() => {
+      const timerId = hudLater(() => {
         MJ_TOKEN_SYNC_BURST_TIMERS = MJ_TOKEN_SYNC_BURST_TIMERS.filter((id) => id !== timerId);
         // Les premiers passages retentent davantage car Roll20 met parfois la vraie selection a jour apres le mouseup.
         const retries = index <= 2 ? 3 : 1;
@@ -1379,11 +1417,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const delay = Math.max(0, parseIntSafe(delayMs, 0));
     const retries = Math.max(0, parseIntSafe(retryCount, 0));
     if (MJ_TOKEN_SYNC_TIMER) {
-      clearTimeout(MJ_TOKEN_SYNC_TIMER);
+      hudCancelTimer(MJ_TOKEN_SYNC_TIMER);
       MJ_TOKEN_SYNC_TIMER = null;
     }
 
-    MJ_TOKEN_SYNC_TIMER = setTimeout(() => {
+    MJ_TOKEN_SYNC_TIMER = hudLater(() => {
       MJ_TOKEN_SYNC_TIMER = null;
       updateSelectedTokenDebugLabel();
 
@@ -1478,7 +1516,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     let boundAny = false;
     eventNames.forEach((eventName) => {
       try {
-        canvas.on(eventName, (payload) => {
+        const handler = (payload) => {
+          if (HUD_DISPOSED || window.d20?.engine?.canvas !== canvas) return;
           rememberTokenSelectionSnapshot(payload);
           updatePointedFromPayload(eventName, payload);
           if (eventName.indexOf('selection:') === 0 || eventName === 'object:selected') {
@@ -1486,7 +1525,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
           }
           // Roll20 updates active selection asynchronously on some canvas events.
           scheduleMjTokenSyncBurst('Synchronisation token');
-        });
+        };
+        canvas.on(eventName, handler);
+        HUD_CLEANUPS.push(() => { if (typeof canvas.off === 'function') canvas.off(eventName, handler); });
         boundAny = true;
       } catch (_error) {}
     });
@@ -1509,6 +1550,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (original.__tmHudWrapped) return true;
 
       const wrapped = function (...args) {
+        if (HUD_DISPOSED) return original.apply(this, args);
         try {
           args.forEach((arg) => rememberTokenSelectionSnapshot(arg));
           rememberTokenSelectionSnapshot(this);
@@ -1533,7 +1575,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         return false;
       }
 
-      return owner[methodName] === wrapped;
+      if (owner[methodName] !== wrapped) return false;
+      HUD_CLEANUPS.push(() => { if (owner[methodName] === wrapped) owner[methodName] = original; });
+      return true;
     };
 
     const wrapMethod = (methodName, afterCall) => {
@@ -1545,7 +1589,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     };
 
     const clearSnapshotIfNoSelection = () => {
-      setTimeout(() => {
+      hudLater(() => {
         const selectedModels = getSelectedGraphicModels();
         if (selectedModels.length) return;
         const snapshot = getTokenEditorSelectionSnapshot();
@@ -1596,8 +1640,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     ['pointerup', 'mouseup', 'click'].forEach((eventName) => {
       try {
-        document.addEventListener(eventName, handler, true);
-        window.addEventListener(eventName, handler, true);
+        listenHud(document, eventName, handler, true);
+        listenHud(window, eventName, handler, true);
       } catch (_error) {}
     });
 
@@ -1643,6 +1687,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function prefetchCharacterAttributes(char, onLoaded = null) {
+    if (HUD_DISPOSED) return;
     const id = getCharacterId(char);
     if (!id) return;
 
@@ -1673,12 +1718,14 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     try {
       fetchFn.call(collection, {
         success: () => {
+          if (HUD_DISPOSED) return;
           markCharacterPrefetched(char);
           invalidateRepeatingSectionCache();
           updateHudSyncIndicator();
           flushPrefetchCallbacks(char);
         },
         error: () => {
+          if (HUD_DISPOSED) return;
           PREFETCH_PENDING_CHAR_IDS.delete(id);
           PREFETCH_CALLBACKS_BY_CHAR_ID.delete(id);
           updateHudSyncIndicator();
@@ -1894,7 +1941,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
     clearMjTokenSyncBurst();
     if (MJ_TOKEN_SYNC_TIMER) {
-      clearTimeout(MJ_TOKEN_SYNC_TIMER);
+      hudCancelTimer(MJ_TOKEN_SYNC_TIMER);
       MJ_TOKEN_SYNC_TIMER = null;
     }
     clearEquipmentSync();
@@ -1964,6 +2011,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         return getHudDebugHistory();
       },
       hardRefresh: (reason = 'Hard refresh manuel') => hardRefreshHud(reason),
+      dispose: disposeHud,
     };
   }
 
@@ -2505,7 +2553,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (isAttackAction && hasAnyActiveGlobalModifierByKey('damage')) {
       const char = getSelectedChar();
       triggerNativeRecalc('damage');
-      setTimeout(() => {
+      hudLater(() => {
         if (getSelectedChar() !== char) return;
         ta.value = command;
         ta.dispatchEvent(new Event('input', { bubbles: true }));
@@ -3010,7 +3058,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       if (!changedDom) {
         setRollModeByCharacterAttrs(ROLL_MODE);
       }
-      setTimeout(syncRollModeFromSheet, 700);
+      hudLater(syncRollModeFromSheet, 700);
     }
   }
 
@@ -4172,7 +4220,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     triggerNativeRecalc(key);
 
     // Re-apply once async updates settled (Roll20 sheet/UI latency).
-    setTimeout(() => {
+    hudLater(() => {
       if (getSelectedChar() !== char) return;
       if (masterFlag) syncGlobalMasterFlags(masterFlag);
       recomputeGlobalModifierDerivedAttrs(key);
@@ -4567,7 +4615,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (!key || key === 'ac') {
       invokeSheetFunction('update_ac');
       const char = getSelectedChar();
-      setTimeout(() => { if (getSelectedChar() === char) syncArmorClassFromGlobalMods(); }, 90);
+      hudLater(() => { if (getSelectedChar() === char) syncArmorClassFromGlobalMods(); }, 90);
     }
   }
 
@@ -8375,7 +8423,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (sec === 'settings') constrainHudPosition(true);
 
     if (sec === 'characters') {
-      requestAnimationFrame(() => {
+      hudFrame(() => {
         const searchInput = popup.querySelector('input[data-char-filter]');
         if (!searchInput) return;
         searchInput.focus();
@@ -8490,7 +8538,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     TOOLTIP_PENDING = { label, x, y };
     if (TOOLTIP_RAF) return;
 
-    TOOLTIP_RAF = requestAnimationFrame(() => {
+    TOOLTIP_RAF = hudFrame(() => {
       TOOLTIP_RAF = null;
       const pending = TOOLTIP_PENDING;
       if (!pending) return;
@@ -8504,7 +8552,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function hideTooltip() {
     TOOLTIP_PENDING = null;
     if (TOOLTIP_RAF) {
-      cancelAnimationFrame(TOOLTIP_RAF);
+      hudCancelFrame(TOOLTIP_RAF);
       TOOLTIP_RAF = null;
     }
     tooltip.style.opacity = '0';
@@ -8512,7 +8560,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
 /* ================= EVENTS ================= */
 
-  root.addEventListener('pointerdown', (e) => {
+  listenHud(root, 'pointerdown', (e) => {
     const handle = e.target.closest('button[data-hud-drag-handle]');
     if (!handle || !root.contains(handle)) return;
     e.preventDefault();
@@ -8520,29 +8568,29 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     startHudDrag(e, handle);
   });
 
-  window.addEventListener('pointermove', (e) => {
+  listenHud(window, 'pointermove', (e) => {
     moveHudDrag(e);
   });
 
-  window.addEventListener('pointerup', (e) => {
+  listenHud(window, 'pointerup', (e) => {
     stopHudDrag(e);
   });
 
-  window.addEventListener('mouseup', () => {
+  listenHud(window, 'mouseup', () => {
     if (!isCurrentPlayerGm()) return;
     scheduleMjTokenSyncBurst('Synchronisation token');
   });
 
-  window.addEventListener('pointercancel', (e) => {
+  listenHud(window, 'pointercancel', (e) => {
     stopHudDrag(e);
   });
 
-  window.addEventListener('resize', () => {
+  listenHud(window, 'resize', () => {
     stopHudDrag();
     constrainHudPosition(true);
   });
-  window.addEventListener('blur', () => stopHudDrag());
-  window.addEventListener('keydown', (event) => {
+  listenHud(window, 'blur', () => stopHudDrag());
+  listenHud(window, 'keydown', (event) => {
     if (event.ctrlKey && event.altKey && !event.metaKey && !event.shiftKey && event.code === 'KeyH') {
       event.preventDefault();
       event.stopPropagation();
@@ -8577,17 +8625,17 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     hideTooltip();
   }
 
-  window.addEventListener('keydown', (e) => {
+  listenHud(window, 'keydown', (e) => {
     if (e.code !== 'ControlLeft') return;
     applyLeftCtrlEasterEggTooltips(true);
   });
 
-  window.addEventListener('keyup', (e) => {
+  listenHud(window, 'keyup', (e) => {
     if (e.code !== 'ControlLeft') return;
     applyLeftCtrlEasterEggTooltips(false);
   });
 
-  window.addEventListener('blur', () => {
+  listenHud(window, 'blur', () => {
     applyLeftCtrlEasterEggTooltips(false);
   });
 
@@ -8600,7 +8648,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     return true;
   }
 
-  root.addEventListener('click', (e) => {
+  listenHud(root, 'click', (e) => {
     if (rejectStalePopupAction(e)) return;
     const btn = e.target.closest('button');
     if (btn && root.contains(btn)) {
@@ -8778,7 +8826,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     open(toggle.dataset.sec, toggle);
   });
 
-  root.addEventListener('input', (e) => {
+  listenHud(root, 'input', (e) => {
     const searchInput = e.target.closest('input[data-char-filter]');
     if (!searchInput || !root.contains(searchInput)) return;
 
@@ -8804,7 +8852,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
   });
 
-  root.addEventListener('change', (e) => {
+  listenHud(root, 'change', (e) => {
     if (rejectStalePopupAction(e)) return;
     const spellMemInput = e.target.closest('input[type="checkbox"][data-spell-mem-rowid]');
     if (spellMemInput && root.contains(spellMemInput)) {
@@ -8871,7 +8919,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     );
   });
 
-  root.addEventListener('keydown', (e) => {
+  listenHud(root, 'keydown', (e) => {
     const input = e.target.closest('input[data-currency-attr]');
     if (!input || !root.contains(input)) return;
     if (e.key !== 'Enter') return;
@@ -8880,13 +8928,13 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     input.blur();
   });
 
-  root.addEventListener('focusout', (e) => {
+  listenHud(root, 'focusout', (e) => {
     const input = e.target.closest('input[data-currency-attr]');
     if (!input || !root.contains(input)) return;
     commitCurrencyInput(input);
   });
 
-  root.addEventListener('mousemove', (e) => {
+  listenHud(root, 'mousemove', (e) => {
     const target = e.target.closest('[data-label]');
     if (!target || !root.contains(target)) {
       hideTooltip();
@@ -8896,7 +8944,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     showTooltip(target.dataset.label, e.clientX, e.clientY);
   });
 
-  root.addEventListener('mouseleave', hideTooltip);
+  listenHud(root, 'mouseleave', hideTooltip);
 
 /* ================= INIT ================= */
 
@@ -8919,7 +8967,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   syncGlobalMasterFlags();
   recomputeGlobalModifierDerivedAttrs();
   setRollMode(detectRollMode(), false);
-  setTimeout(syncRollModeFromSheet, 1000);
+  hudLater(syncRollModeFromSheet, 1000);
   function runHudMaintenanceTick() {
     bindMjCanvasSelectionSync();
     bindTokenEditorSelectionSync();
@@ -8945,5 +8993,30 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     updateHudSyncIndicator();
   }
 
-  setInterval(runHudMaintenanceTick, HUD_MAINTENANCE_INTERVAL_MS);
+  HUD_MAINTENANCE_TIMER = window.setInterval(runHudMaintenanceTick, HUD_MAINTENANCE_INTERVAL_MS);
+
+  function disposeHud() {
+    if (HUD_DISPOSED) return;
+    HUD_DISPOSED = true;
+    HUD_ABORT.abort();
+    window.clearInterval(HUD_MAINTENANCE_TIMER);
+    clearEquipmentSync();
+    clearMjTokenSyncBurst();
+    for (const id of HUD_TIMERS) window.clearTimeout(id);
+    HUD_TIMERS.clear();
+    for (const id of HUD_FRAMES) window.cancelAnimationFrame(id);
+    HUD_FRAMES.clear();
+    PREFETCH_PENDING_CHAR_IDS.clear();
+    PREFETCH_CALLBACKS_BY_CHAR_ID.clear();
+    for (const cleanup of HUD_CLEANUPS.splice(0)) {
+      try { cleanup(); } catch (_error) {}
+    }
+    closePopup();
+    root.remove();
+    tooltip.remove();
+    style.remove();
+    if (window.__ROLL20_HUD_DEBUG__?.dispose === disposeHud) delete window.__ROLL20_HUD_DEBUG__;
+  }
+
+  listenHud(window, 'pagehide', event => { if (!event.persisted) disposeHud(); });
 })();

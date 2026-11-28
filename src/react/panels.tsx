@@ -119,3 +119,5 @@ export function unmountPanel(element: HTMLElement): void {
   entry.root.unmount();
   delete element.dataset.hudReact;
 }
+
+export { mountToolbar, unmountToolbar } from './toolbar';

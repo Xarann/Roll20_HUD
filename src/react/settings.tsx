@@ -5,7 +5,7 @@
  */
 export function SettingsPanel() {
   return (
-    <div className="tm-settings-col" data-hud-react="settings">
+    <div className="tm-settings-col">
       <div className="tm-cell"><button type="button" className="tm-scale-btn" data-scale="up" data-label="Augmenter la taille" aria-label="Augmenter la taille">+</button></div>
       <div className="tm-cell"><button type="button" className="tm-scale-btn" data-scale="down" data-label="Réduire la taille" aria-label="Réduire la taille">-</button></div>
       <div className="tm-cell"><button type="button" className="tm-scale-btn tm-move-btn" data-hud-drag-handle="1" data-label="Maintenir et glisser pour déplacer le HUD" aria-label="Déplacer le HUD">⌖</button></div>

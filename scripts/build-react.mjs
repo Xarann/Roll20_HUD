@@ -34,9 +34,9 @@ function replaceOnce(from, to) {
 }
 replaceOnce('// @name         Roll20 HUD Next (Full)', '// @name         Roll20 HUD Next (React alpha)');
 replaceOnce('// @namespace    http://tampermonkey.net/', '// @namespace    http://tampermonkey.net/roll20-hud-react-alpha');
-replaceOnce('// @version      8.21', '// @version      9.0.0-alpha.2');
+replaceOnce('// @version      8.21', '// @version      9.0.0-alpha.3');
 if (source.split("version: '8.21'").length !== 3) throw new Error('Unexpected debug version count');
-source = source.replaceAll("version: '8.21'", "version: '9.0.0-alpha.2'");
+source = source.replaceAll("version: '8.21'", "version: '9.0.0-alpha.3'");
 const licenses = ['react', 'react-dom', 'scheduler'].map(name =>
   '/* ' + name + '\n' + readFileSync(join(root, 'node_modules', name, 'LICENSE'), 'utf8').replaceAll('*/', '* /') + '\n*/'
 ).join('\n');
@@ -47,5 +47,14 @@ replaceOnce('    const content = buildPopupContent(currentSection);\n    CURRENT
 replaceOnce('    currentPopup.innerHTML = content;', '    if (!Roll20HudReact.renderPanel(currentPopup, currentSection, model, Boolean(opts.force))) return false;');
 replaceOnce('    popup.innerHTML = buildPopupContent(sec);', '');
 replaceOnce('    getPopupMountTarget(sec, el).appendChild(popup);', '    getPopupMountTarget(sec, el).appendChild(popup);\n    Roll20HudReact.renderPanel(popup, sec, getReactPanelModel(sec));');
+// Replace only the explicitly delimited legacy toolbar shell.
+const toolbarStart = "  root.innerHTML = `";
+const toolbarEnd = "\n\n  document.body.appendChild(root);";
+const startAt = source.indexOf(toolbarStart);
+const endAt = source.indexOf(toolbarEnd,startAt);
+if (startAt < 0 || endAt <= startAt || source.indexOf(toolbarStart,startAt+toolbarStart.length)!==-1) throw new Error('Invalid toolbar integration anchors');
+const toolbarCode = "  Roll20HudReact.mountToolbar(root, {labels:LABELS,icons:Object.fromEntries(['Fiches','coins','initiative','Red_Heart_plus','Red_Heart_minus','Green_Heart_plus','Green_Heart_minus','Blue_Hearth_plus','Blue_Hearth_minus','advantage','normal','disadvantage','Skills','Saves','Attributs','Ressources','Capacity','Equipements','Fight','Spells','Mods'].map(name=>[name,icon(name)]))});";
+source = source.slice(0,startAt)+toolbarCode+source.slice(endAt);
+replaceOnce('    root.remove();','    Roll20HudReact.unmountToolbar(root);\n    root.remove();');
 mkdirSync(join(root, 'dist'), { recursive: true });
 writeFileSync(join(root, 'dist/roll20-hud-react.user.js'), source);
