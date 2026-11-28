@@ -14,7 +14,7 @@ const end = '  // END GENERATED: viewport.ts';
 try {
   const compiled = join(temp, 'viewport.js');
   execFileSync(process.execPath, [
-    require.resolve('typescript/bin/tsc'), '--strict', '--module', 'none', '--target', 'ES2020', '--outFile', compiled,
+    require.resolve('typescript/bin/tsc'), '--strict', '--typeRoots', temp, '--module', 'none', '--target', 'ES2020', '--outFile', compiled,
     join(root, 'src/viewport.ts'),
   ], { stdio: 'inherit' });
   const source = readFileSync(output, 'utf8');
