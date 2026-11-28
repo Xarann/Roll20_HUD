@@ -76,3 +76,7 @@ React alpha.3 renders the toolbar shell as JSX in addition to all twelve popups.
 ## Checkpoint 9 — live React toolbar state and qualification handoff
 
 The toolbar now renders changing vital values, active roll mode, role, confirmed token label, expanded panel and synchronization status from a dedicated typed view state. React owns these attributes in the alpha; separate permanently empty popup hosts isolate popup roots. Native domain actions still run in the compatibility controller. A mixed equipment burst containing native worker activity no longer permits fallback retries to overwrite the authoritative weight. The release gate and rollback procedure are in [QUALIFICATION.md](QUALIFICATION.md). Alpha.4 is intended for final offline qualification, not unconditional production release.
+
+## Checkpoint 10 — simplify build integration and measure offline rendering
+
+The UI adapter is now an explicit optional dependency in the source controller. The React build no longer patches eight legacy function bodies or slices the toolbar markup out of the source; it injects the bundled view adapter at one marker and sets separate userscript metadata. The compatibility build uses the same source with a null view adapter. The CI also records comparable popup-open timings and DOM sizes from a populated offline fixture and verifies byte-identical rebuilds with SHA-256. These measurements are descriptive rather than real-game performance guarantees.

@@ -20,6 +20,7 @@
   'use strict';
   // Prevent competing instances (including stable + alpha) in one editor.
   if (document.getElementById('tm-root')) return;
+  const HUD_REACT_VIEW = null; // HUD_REACT_VIEW
   let HUD_DISPOSED = false;
   const HUD_ABORT = new AbortController();
   const HUD_TIMERS = new Set();
@@ -1336,6 +1337,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function updateSelectedTokenDebugLabel() {
+    if (HUD_REACT_VIEW) {
+      const token = getConfirmedMjTokenModel();
+      HUD_REACT_VIEW.updateToolbar(root,{tokenLabel:token?getGraphicDisplayName(token):''});
+      return;
+    }
     if (!root) return;
 
     const debugBox = root.querySelector('[data-selected-token-debug]');
@@ -1749,6 +1755,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     HUD_SYNC_STATUS = normalized;
     HUD_SYNC_REASON = String(reason || '').trim();
     pushHudDebugEvent('sync-status', { status: HUD_SYNC_STATUS, reason: HUD_SYNC_REASON }, { dedupeMs: 1200 });
+    if (HUD_REACT_VIEW) {
+      HUD_REACT_VIEW.updateToolbar(root, { syncStatus: HUD_SYNC_STATUS, syncReason: HUD_SYNC_REASON });
+      return;
+    }
 
     if (!root) return;
     const indicator = root.querySelector('[data-sync-indicator]');
@@ -2017,6 +2027,20 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function updateCharacterSwitchButton() {
+    if (HUD_REACT_VIEW) {
+      const mj=isCurrentPlayerGm();
+      root.classList.toggle('tm-mode-mj',mj);
+      const current=getSelectedChar();
+      const chars=getAvailableCharacters();
+      const name=getCharacterDisplayName(current);
+      const type=getCharacterSheetTypeUi(current);
+      const characterLabel=chars.length>1 ? `Fiche active : ${name} [${type.label}] (${chars.length} fiches, clic pour choisir)` : `Fiche active : ${name} [${type.label}]`;
+      const token=getConfirmedMjTokenModel();
+      HUD_REACT_VIEW.updateToolbar(root,{mj,characterLabel,tokenLabel:token?getGraphicDisplayName(token):'',modsLabel:mj?'Traits et actions legendaires du token':'Modificateurs Globaux'});
+      updateHudSyncIndicator();
+      if (mj && currentPopup && ['characters','currency','skill','resource','equipment'].includes(currentSection)) closePopup();
+      return;
+    }
     if (!root) return;
     const isMjMode = isCurrentPlayerGm();
     root.classList.toggle('tm-mode-mj', isMjMode);
@@ -2989,6 +3013,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function updateRollModeVisual() {
+    if (HUD_REACT_VIEW) {
+      HUD_REACT_VIEW.updateToolbar(root,{rollMode:ROLL_MODE});
+      return;
+    }
     const buttons = document.querySelectorAll('#tm-stats-grid .mode-btn');
     buttons.forEach((btn) => {
       const active = btn.dataset.rollMode === ROLL_MODE;
@@ -3305,6 +3333,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const hp = getHpState();
     LAST_RENDERED_HP_CHAR = getSelectedChar();
     LAST_RENDERED_HP_TOKEN = getConfirmedMjTokenModel();
+    if (HUD_REACT_VIEW) {
+      HUD_REACT_VIEW.updateToolbar(root, { hp });
+      return;
+    }
     updateVitalCell('max', 'HP Max', hp.max);
     updateVitalCell('current', 'HP Current', hp.current);
     updateVitalCell('temp', 'HP Temp', hp.temp);
@@ -6887,6 +6919,9 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   const root = document.createElement('div');
   root.id = 'tm-root';
 
+  if (HUD_REACT_VIEW) {
+    HUD_REACT_VIEW.mountToolbar(root, {labels:LABELS,icons:Object.fromEntries(['Fiches','coins','initiative','Red_Heart_plus','Red_Heart_minus','Green_Heart_plus','Green_Heart_minus','Blue_Hearth_plus','Blue_Hearth_minus','advantage','normal','disadvantage','Skills','Saves','Attributs','Ressources','Capacity','Equipements','Fight','Spells','Mods'].map(name=>[name,icon(name)]))});
+  } else {
   root.innerHTML = `
     <div id="tm-bar" role="toolbar" aria-label="HUD Roll20">
       <div id="tm-left-tools" role="group" aria-label="Fiche et réglages">
@@ -6967,6 +7002,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       <div id="tm-popup-zone" data-label="Zone accordéon"></div>
     </div>
   `;
+  }
 
   document.body.appendChild(root);
   const popupHost = root.querySelector('#tm-popup-zone');
@@ -8305,6 +8341,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function syncPopupToggleAccessibility() {
+    if (HUD_REACT_VIEW) {
+      HUD_REACT_VIEW.updateToolbar(root,{openSection:currentPopup?currentSection:null});
+      return;
+    }
     if (!root) return;
     root.querySelectorAll('.toggle[data-sec]').forEach((toggle) => {
       const section = String(toggle.dataset.sec || '');
@@ -8316,6 +8356,57 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         toggle.removeAttribute('aria-controls');
       }
     });
+  }
+
+  // React receives plain serializable presentation data only.
+  function getReactPanelModel(sec) {
+    switch (sec) {
+      case 'settings': return { kind: 'settings' };
+      case 'attr':
+      case 'jds':
+      case 'skill': {
+        const cols = sec === 'attr'
+          ? [['strength','dexterity','constitution'],['intelligence','wisdom','charisma']]
+          : sec === 'jds'
+          ? [['save_strength','save_dexterity','save_constitution'],['save_intelligence','save_wisdom','save_charisma']]
+          : Array.from({length:6}, (_, i) => [SKILLS[i],SKILLS[i+6],SKILLS[i+12]]);
+        const rows = [0,1,2].map(i => cols.map(col => ({ cmd: col[i], label: LABELS[col[i]], image: icon(col[i]) })));
+        return {kind:'commands',rows};
+      }
+      case 'combat': return {kind:'combat',actions:getCombatActions()};
+      case 'resource': {
+        const items=getResourcesState(); updateResourcePanelWidth(items);
+        return {kind:'resource',items};
+      }
+      case 'currency': {
+        const state=getCurrencyState();
+        return {kind:'currency',items:state.items,total:formatPoTotal(state.totalPo)};
+      }
+      case 'characters': {
+        const chars=getAvailableCharacters();
+        const active=getSelectedChar();
+        const query=String(CHARACTER_FILTER_QUERY||'').trimStart();
+        const token=normalizeSheetTypeToken(query);
+        const items=chars.filter(char=>!token||normalizeSheetTypeToken(getCharacterDisplayName(char)).includes(token)).map((char,index)=>({
+          id:getCharacterId(char),name:getCharacterDisplayName(char),...getCharacterSheetTypeUi(char),
+          index,active:getCharacterId(char)===getCharacterId(active)
+        })).reverse();
+        return {kind:'characters',total:chars.length,query,activeName:getCharacterDisplayName(active),activeType:getCharacterSheetTypeUi(active),items};
+      }
+      case 'equipment': return {kind:'equipment',...getEquipmentState()};
+      case 'mods': if (!isCurrentPlayerGm()) return {kind:'modifiers',categories:getGlobalModifiersState()};
+      // fall through: MJ uses the traits view
+      case 'traits': {
+        const state=getTraitsState();
+        return {kind:'traits',selected:state.selected,groups:state.groups.map(group=>({...group,className:traitSourceClass(group.source),open:Boolean(TRAIT_SOURCE_OPEN[group.source])}))};
+      }
+      case 'spells': {
+        const state=getSpellsState();
+        // getSpellsState already merges the explicitly owned sheet DOM flags.
+        return {kind:'spells',...state,levels:state.levels.map(group=>({...group,open:Boolean(SPELL_LEVEL_OPEN[group.level])}))};
+      }
+      default: throw new Error('Unsupported panel: '+sec);
+    }
   }
 
   function buildPopupContent(sec) {
@@ -8362,6 +8453,15 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function getPopupMountTarget(sec, toggleElement) {
+    if (HUD_REACT_VIEW) {
+      if (['settings','characters','currency'].includes(sec)) {
+        const host=root.querySelector('[data-hud-popup-host="'+sec+'"]');
+        if(!host) throw new Error('Missing React popup host: '+sec);
+        return host;
+      }
+      return popupHost || el;
+      return;
+    }
     if (sec === 'settings' || sec === 'characters' || sec === 'currency') {
       return toggleElement.closest?.('.tm-toggle-anchor') || toggleElement.parentElement || toggleElement;
     }
@@ -8369,7 +8469,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function closePopup() {
-    if (currentPopup) currentPopup.remove();
+    if (currentPopup) {
+      if (HUD_REACT_VIEW) HUD_REACT_VIEW.unmountPanel(currentPopup);
+      currentPopup.remove();
+    }
     currentPopup = null;
     currentSection = null;
     CURRENT_POPUP_CHAR = null;
@@ -8380,14 +8483,18 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (!currentPopup || !currentSection || section !== currentSection) return false;
 
     const opts = options || {};
-    const content = buildPopupContent(currentSection);
+    const model = HUD_REACT_VIEW ? getReactPanelModel(currentSection) : null;
+    const content = HUD_REACT_VIEW ? null : buildPopupContent(currentSection);
     CURRENT_POPUP_CHAR = getSelectedChar();
-    if (!content) return false;
-    if (!opts.force && currentPopup.innerHTML === content) return false;
+    if (!HUD_REACT_VIEW && (!content || (!opts.force && currentPopup.innerHTML === content))) return false;
 
     const scrollTop = currentPopup.scrollTop;
     const scrollLeft = currentPopup.scrollLeft;
-    currentPopup.innerHTML = content;
+    if (HUD_REACT_VIEW) {
+      if (!HUD_REACT_VIEW.renderPanel(currentPopup, currentSection, model, Boolean(opts.force))) return false;
+    } else {
+      currentPopup.innerHTML = content;
+    }
 
     if (opts.preserveScroll !== false) {
       currentPopup.scrollTop = scrollTop;
@@ -8414,12 +8521,13 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     popup.id = getPopupDomId(sec);
     popup.setAttribute('role', 'region');
     popup.setAttribute('aria-label', POPUP_LABELS[sec] || String(sec || 'Panneau'));
-    popup.innerHTML = buildPopupContent(sec);
+    if (!HUD_REACT_VIEW) popup.innerHTML = buildPopupContent(sec);
 
     const popupClasses = getPopupClassNames(sec);
     if (popupClasses.length) popup.classList.add(...popupClasses);
 
     getPopupMountTarget(sec, el).appendChild(popup);
+    if (HUD_REACT_VIEW) HUD_REACT_VIEW.renderPanel(popup, sec, getReactPanelModel(sec));
 
     currentPopup = popup;
     currentSection = sec;
@@ -8604,6 +8712,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }, true);
 
   function applyLeftCtrlEasterEggTooltips(enabled) {
+    if (HUD_REACT_VIEW) {
+      HUD_REACT_VIEW.updateToolbar(root,{easterEgg:enabled});
+      hideTooltip();
+      return;
+    }
     if (!root) return;
 
     const setLabel = (selector, easterLabel) => {
@@ -9017,6 +9130,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       try { cleanup(); } catch (_error) {}
     }
     closePopup();
+    if (HUD_REACT_VIEW) HUD_REACT_VIEW.unmountToolbar(root);
     root.remove();
     tooltip.remove();
     style.remove();

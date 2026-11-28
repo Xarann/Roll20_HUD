@@ -16,7 +16,7 @@ python -m pip install -r requirements-test.txt
 python -m playwright install chromium
 ```
 
-Run `python tests/test_hud.py`, `test_business.py`, `test_equipment.py`, `test_tokens.py`, `test_sheets.py`, `test_panels.py`, `test_lifecycle.py` (all under tests/), first with the default stable script and then with HUD_SCRIPT=dist/roll20-hud-react.user.js and HUD_EXPECTED_VERSION set to the alpha version in the userscript header. CI runs both. The CI artifact is the installable script and lockfile. No npm CDN is loaded at runtime. The Roll20 icon URLs still point to the existing repository.
+Run `python tests/test_hud.py`, `test_business.py`, `test_equipment.py`, `test_tokens.py`, `test_sheets.py`, `test_panels.py`, `test_lifecycle.py` (all under tests/), first with the default stable script and then with HUD_SCRIPT=dist/roll20-hud-react.user.js and HUD_EXPECTED_VERSION set to the alpha version in the userscript header. CI runs both. The CI artifact is the installable script, lockfile, comparative fixture measurements and SHA-256 checksum. CI rebuilds the exact source and checks that the produced script is byte-identical. No npm CDN is loaded at runtime. The Roll20 icon URLs still point to the existing repository.
 
 ## Real Roll20 gate (authorized disposable campaign only)
 
@@ -37,7 +37,7 @@ Any misdirected write, missing essential behavior, native worker incompatibility
 - `src/react/`: typed serializable presentation models, toolbar state and components.
 - `roll20_hud.user.js`: preserved compatibility build and transitional legacy domain/action controller.
 - `scripts/build.mjs`: verifies generated typed regions.
-- `scripts/build-react.mjs`: embeds React/Vite output in the compatibility controller; explicit integration anchors fail closed if the source changes unexpectedly.
+- `scripts/build-react.mjs`: embeds React/Vite output at one explicit view-adapter marker in the compatibility controller; the source itself owns the integration branches.
 - `tests/`: unit tests and offline browser fixtures. No live campaign is contacted.
 
 The visual migration does not imply a complete TypeScript rewrite of the domain. The remaining legacy controller can be split and typed incrementally once real integration parity is established.

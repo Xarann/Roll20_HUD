@@ -32,7 +32,7 @@ jobs:
       - run: python tests/test_hud.py
         env:
           HUD_SCRIPT: dist/roll20-hud-react.user.js
-          HUD_EXPECTED_VERSION: 9.0.0-alpha.4
+          HUD_EXPECTED_VERSION: 9.0.0-alpha.5
       - run: python tests/test_business.py
         env:
           HUD_SCRIPT: dist/roll20-hud-react.user.js
@@ -51,10 +51,18 @@ jobs:
       - run: python tests/test_lifecycle.py
         env:
           HUD_SCRIPT: dist/roll20-hud-react.user.js
+      - run: python tests/benchmark_popups.py
+      - run: |
+          sha256sum dist/roll20-hud-react.user.js > /tmp/roll20-hud.sha256
+          npm run build:react
+          sha256sum -c /tmp/roll20-hud.sha256
+          cp /tmp/roll20-hud.sha256 dist/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: roll20-hud-react-alpha
           path: |
             dist/roll20-hud-react.user.js
             package-lock.json
+            dist/qualification-metrics.json
+            dist/SHA256SUMS
           if-no-files-found: error
