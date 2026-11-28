@@ -14,9 +14,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npm install --ignore-scripts --no-audit --no-fund
-      # Temporary checkpoint transport: public npm lockfile, no credentials.
-      - run: node -e "const b=require('fs').readFileSync('package-lock.json').toString('base64'); for(let i=0;i<b.length;i+=1000)console.log('HUD_LOCK_'+i+'='+b.slice(i,i+1000))"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm test
       - run: npm run build:react
       - uses: actions/setup-python@v5
