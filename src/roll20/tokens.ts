@@ -44,3 +44,15 @@ function roll20WriteBarField(model: Roll20BarModel | null | undefined, field: st
   model.set(field, value);
   return true;
 }
+/** Read canonical numeric bar values; do not turn missing or malformed data into HP. */
+function roll20ReadBarInteger(model: Roll20BarModel | null | undefined, field: string): number {
+  try {
+    if (!/^bar[123]_(?:value|max)$/.test(field) || typeof model?.get !== 'function') return NaN;
+    const raw = model.get(field);
+    if (typeof raw !== 'number' && (typeof raw !== 'string' || !/^-?\d+$/.test(raw.trim()))) return NaN;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) ? value : NaN;
+  } catch {
+    return NaN;
+  }
+}

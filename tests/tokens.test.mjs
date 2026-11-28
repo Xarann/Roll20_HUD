@@ -4,8 +4,8 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../roll20_hud.user.js', import.meta.url), 'utf8');
 const generated = source.split('// BEGIN GENERATED: roll20/tokens.ts')[1].split('// END GENERATED: roll20/tokens.ts')[0];
-const { roll20SelectionEntries: entries, roll20SingleSelection: single, roll20WriteBarField: write } =
-  runInNewContext(generated + '\n({roll20SelectionEntries,roll20SingleSelection,roll20WriteBarField})');
+const { roll20SelectionEntries: entries, roll20SingleSelection: single, roll20WriteBarField: write, roll20ReadBarInteger: read } =
+  runInNewContext(generated + '\n({roll20SelectionEntries,roll20SingleSelection,roll20WriteBarField,roll20ReadBarInteger})');
 const a = {id:'a'}, b = {id:'b'};
 test('explicit empty canvas selection overrides stale alternate source', () => {
   assert.equal(entries({canvas:{getActiveObjects:()=>[]},selected:()=>[a]}).length,0);
@@ -40,4 +40,15 @@ test('bar write changes only requested field', () => {
 });
 test('mutation failure cannot be reported as success', () => {
   assert.throws(()=>write({get:()=> '2',set(){throw Error('failed')}},'bar3_value','3'),/failed/);
+});
+
+test('canonical numeric HP reads preserve zero and reject malformed or missing data', () => {
+  for (const [raw,expected] of [[0,0],['0',0],[' 12 ',12],[-3,-3],['-3',-3]]) {
+    assert.equal(read({get:()=>raw},'bar3_value'),expected);
+  }
+  for (const raw of [null,undefined,'',' ','9oops','3.5','1e2',NaN,Infinity,{},false,Number.MAX_SAFE_INTEGER+1]) {
+    assert.ok(Number.isNaN(read({get:()=>raw},'bar3_value')));
+  }
+  assert.ok(Number.isNaN(read({get(){throw Error('offline')}},'bar3_value')));
+  assert.ok(Number.isNaN(read({get:()=>9},'name')));
 });

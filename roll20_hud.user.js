@@ -1117,6 +1117,21 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       model.set(field, value);
       return true;
   }
+  /** Read canonical numeric bar values; do not turn missing or malformed data into HP. */
+  function roll20ReadBarInteger(model, field) {
+      try {
+          if (!/^bar[123]_(?:value|max)$/.test(field) || typeof model?.get !== 'function')
+              return NaN;
+          const raw = model.get(field);
+          if (typeof raw !== 'number' && (typeof raw !== 'string' || !/^-?\d+$/.test(raw.trim())))
+              return NaN;
+          const value = Number(raw);
+          return Number.isSafeInteger(value) ? value : NaN;
+      }
+      catch {
+          return NaN;
+      }
+  }
   // END GENERATED: roll20/tokens.ts
 
   function resolveConfirmedGraphic(entry) {
@@ -1144,7 +1159,12 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
   function getConfirmedMjTokenModel() {
     if (!isCurrentPlayerGm()) return null;
-    return roll20SingleSelection(roll20SelectionEntries(window.d20?.engine), resolveConfirmedGraphic);
+    try {
+      return roll20SingleSelection(roll20SelectionEntries(window.d20?.engine), resolveConfirmedGraphic);
+    } catch (error) {
+      pushHudDebugEvent('token:selection-error', { error: String(error) }, { dedupeMs: 1000 });
+      return null;
+    }
   }
 
   function setGraphicField(graphicModel, field, value) {
@@ -1283,16 +1303,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     if (!debugBox) return;
 
     const isMjMode = isCurrentPlayerGm();
-    const tokenName = isMjMode ? getSelectedMapTokenName() : '';
-    const editorSnapshot = isMjMode ? getTokenEditorSelectionSnapshot() : null;
-    const uiSnapshot = isMjMode ? (readUiOverlaySelectionSnapshot() || LAST_UI_OVERLAY_SELECTION) : null;
-    const label =
-      tokenName ||
-      (editorSnapshot?.name
-        ? editorSnapshot.name
-        : uiSnapshot?.name
-          ? uiSnapshot.name
-          : '');
+    const confirmedToken = isMjMode ? getConfirmedMjTokenModel() : null;
+    const label = confirmedToken ? getGraphicDisplayName(confirmedToken) : '';
 
     debugBox.textContent = label;
     debugBox.dataset.label = label;
@@ -1828,6 +1840,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         name: getGraphicDisplayName(graphic),
         represents: getCharacterIdFromGraphicModel(graphic),
         selectedCount: graphics.length,
+        confirmedId: getGraphicModelId(getConfirmedMjTokenModel()),
+        explicitSelectionCount: roll20SelectionEntries(window.d20?.engine).length,
         editorSnapshot: getTokenEditorSelectionSnapshot(),
         uiOverlaySnapshot: LAST_UI_OVERLAY_SELECTION,
       },
@@ -3141,12 +3155,13 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const tokenModel = getMjSelectedTokenModel();
     if (!tokenModel) return null;
 
-    const current = parseIntSafe(getGraphicField(tokenModel, ['bar3_value', 'bar3value']), NaN);
+    const current = roll20ReadBarInteger(tokenModel, 'bar3_value');
 
     return {
       tokenModel,
       hasCurrent: Number.isFinite(current),
       current,
+      max: roll20ReadBarInteger(tokenModel, 'bar3_max'),
     };
   }
 
@@ -3161,7 +3176,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
 
     const char = getCharacterFromSelectedToken();
-    const tokenMax = parseIntSafe(getGraphicField(token, ['bar3_max', 'bar3max']), NaN);
+    const tokenMax = tokenState.max;
     const max = Number.isFinite(tokenMax) ? tokenMax : char ? getPreferredHpMaxValue(char, getPreferredHpAttrModel(char)) : NaN;
     let next = Math.max(0, tokenState.current + delta);
     if (Number.isFinite(max)) next = Math.min(next, Math.max(0, max));
@@ -3190,7 +3205,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const acAttr = char ? getPreferredAcAttrModel(char) : null;
     const hitDiceAttr = char ? getHitDiceAttrModel(char) : null;
 
-    const maxRaw = char ? getPreferredHpMaxValue(char, hpAttr) : null;
+    const sheetMax = char ? getPreferredHpMaxValue(char, hpAttr) : null;
+    const maxRaw = Number.isFinite(tokenHpState?.max) ? Math.max(0, tokenHpState.max) : sheetMax;
     const currentRaw = isCurrentPlayerGm() ? (tokenHpState?.hasCurrent ? tokenHpState.current : null) : hpAttr ? hpAttr.get('current') : null;
     const tempRaw = hpTempAttr ? hpTempAttr.get('current') : null;
     const caRaw = acAttr ? acAttr.get('current') : null;
