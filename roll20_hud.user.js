@@ -55,7 +55,67 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   let LAST_TOKEN_EDITOR_SELECTION = null;
   let LAST_UI_OVERLAY_SELECTION = null;
   let MJ_TOKEN_SYNC_TIMER = null;
-  let EQUIPMENT_SYNC_TIMER = null;
+  // BEGIN GENERATED: roll20/equipment-queue.ts
+  "use strict";
+  function createHudEquipmentQueue() {
+      const jobs = new Map();
+      function cancel(key) {
+          const job = jobs.get(key);
+          if (!job)
+              return;
+          if (job.timer !== null)
+              clearTimeout(job.timer);
+          jobs.delete(key);
+      }
+      function clear() {
+          for (const key of jobs.keys())
+              cancel(key);
+      }
+      function start(key, delays, step, complete) {
+          if (!key || !delays.length)
+              return;
+          cancel(key);
+          const job = { timer: null };
+          jobs.set(key, job);
+          let attempt = 0;
+          function finish(result, error) {
+              if (jobs.get(key) !== job)
+                  return;
+              cancel(key);
+              complete(result, error);
+          }
+          function run() {
+              if (jobs.get(key) !== job)
+                  return;
+              job.timer = null;
+              let keepGoing;
+              try {
+                  keepGoing = step(attempt);
+              }
+              catch (error) {
+                  finish('error', error);
+                  return;
+              }
+              if (jobs.get(key) !== job)
+                  return;
+              if (!keepGoing) {
+                  finish('aborted');
+                  return;
+              }
+              attempt++;
+              if (attempt === delays.length) {
+                  finish('done');
+                  return;
+              }
+              job.timer = setTimeout(run, delays[attempt]);
+          }
+          // First attempt is immediate: another action must not cancel an unapplied write.
+          run();
+      }
+      return { start, cancel, clear, size: () => jobs.size };
+  }
+  // END GENERATED: roll20/equipment-queue.ts
+  const EQUIPMENT_SYNC_QUEUE = createHudEquipmentQueue();
   let MJ_CANVAS_SYNC_BOUND = false;
   let MJ_TOKEN_EDITOR_SYNC_BOUND = false;
   let MJ_FAST_DOM_SELECTION_SYNC_BOUND = false;
@@ -253,26 +313,34 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     return chars[0] || null;
   }
 
+  function setLockedCharacter(next) {
+    if (LOCKED_CHAR !== next) {
+      clearEquipmentSync();
+      LOCKED_CHAR = next;
+    }
+    return LOCKED_CHAR;
+  }
+
   function getSelectedChar() {
     const chars = getAvailableCharacters();
     if (!chars.length) {
-      LOCKED_CHAR = null;
+      setLockedCharacter(null);
       return null;
     }
 
     if (!LOCKED_CHAR) {
-      LOCKED_CHAR = autoDetectCharacter();
+      setLockedCharacter(autoDetectCharacter());
       return LOCKED_CHAR;
     }
 
     const lockedId = getCharacterId(LOCKED_CHAR);
     const updated = chars.find((char) => getCharacterId(char) === lockedId);
     if (updated) {
-      LOCKED_CHAR = updated;
+      setLockedCharacter(updated);
       return LOCKED_CHAR;
     }
 
-    LOCKED_CHAR = autoDetectCharacter();
+    setLockedCharacter(autoDetectCharacter());
     return LOCKED_CHAR;
   }
 
@@ -1691,7 +1759,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       }
     }
 
-    if (EQUIPMENT_SYNC_TIMER) {
+    if (EQUIPMENT_SYNC_QUEUE.size()) {
       setHudSyncStatus('sync', 'Synchronisation equipement');
       return;
     }
@@ -1767,6 +1835,8 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         pendingPrefetch: PREFETCH_PENDING_CHAR_IDS.size,
         queuedPrefetchCallbacks: PREFETCH_CALLBACKS_BY_CHAR_ID.size,
         mjBurstTimers: MJ_TOKEN_SYNC_BURST_TIMERS.length,
+        equipmentSyncJobs: EQUIPMENT_SYNC_QUEUE.size(),
+        equipmentPendingStates: EQUIPMENT_PENDING_STATES.size,
         fastDomSelectionSyncBound: MJ_FAST_DOM_SELECTION_SYNC_BOUND,
         sheetDocumentCache: SHEET_DOCUMENT_CACHE.length,
         sheetDocumentCacheAgeMs: SHEET_DOCUMENT_CACHE_AT ? Date.now() - SHEET_DOCUMENT_CACHE_AT : null,
@@ -1784,12 +1854,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       clearTimeout(MJ_TOKEN_SYNC_TIMER);
       MJ_TOKEN_SYNC_TIMER = null;
     }
-    if (EQUIPMENT_SYNC_TIMER) {
-      clearTimeout(EQUIPMENT_SYNC_TIMER);
-      EQUIPMENT_SYNC_TIMER = null;
-    }
-
-    EQUIPMENT_PENDING_STATES.clear();
+    clearEquipmentSync();
     invalidateRepeatingSectionCache();
     invalidateSheetDocumentCache();
     setHudSyncStatus('sync', reason);
@@ -1978,7 +2043,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function switchHudCharacter(step = 1) {
     const chars = getAvailableCharacters();
     if (!chars.length) {
-      LOCKED_CHAR = null;
+      setLockedCharacter(null);
       updateCharacterSwitchButton();
       return;
     }
@@ -1989,7 +2054,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const baseIndex = currentIndex >= 0 ? currentIndex : 0;
     const nextIndex = ((baseIndex + step) % chars.length + chars.length) % chars.length;
 
-    LOCKED_CHAR = chars[nextIndex];
+    setLockedCharacter(chars[nextIndex]);
     refreshHudAfterCharacterSwitch();
     const selected = LOCKED_CHAR;
     prefetchCharacterAttributes(selected, () => {
@@ -2008,7 +2073,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const found = chars.find((char) => getCharacterId(char) === wantedId);
     if (!found) return false;
 
-    LOCKED_CHAR = found;
+    setLockedCharacter(found);
     invalidateRepeatingSectionCache();
     refreshHudAfterCharacterSwitch();
     const selected = LOCKED_CHAR;
@@ -5131,8 +5196,15 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
 
-  function normalizeEquipmentAttrNameForPending(attrName) {
-    return String(attrName || '').trim().toLowerCase();
+  function equipmentSyncKey(char, attrName) {
+    const characterId = getCharacterId(char);
+    const name = String(attrName || '').trim();
+    return characterId && name ? JSON.stringify([characterId, name]) : '';
+  }
+
+  function clearEquipmentSync() {
+    EQUIPMENT_SYNC_QUEUE.clear();
+    EQUIPMENT_PENDING_STATES.clear();
   }
 
   function pruneEquipmentPendingStates() {
@@ -5144,21 +5216,20 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     });
   }
 
-  function setEquipmentPendingState(attrName, checked) {
-    const key = normalizeEquipmentAttrNameForPending(attrName);
+  function setEquipmentPendingState(char, attrName, checked) {
+    const key = equipmentSyncKey(char, attrName);
     if (!key) return;
     pruneEquipmentPendingStates();
     EQUIPMENT_PENDING_STATES.set(key, { checked: Boolean(checked), at: Date.now() });
   }
 
-  function clearEquipmentPendingState(attrName) {
-    const key = normalizeEquipmentAttrNameForPending(attrName);
-    if (!key) return;
-    EQUIPMENT_PENDING_STATES.delete(key);
+  function clearEquipmentPendingState(char, attrName) {
+    const key = equipmentSyncKey(char, attrName);
+    if (key) EQUIPMENT_PENDING_STATES.delete(key);
   }
 
-  function getEquipmentPendingState(attrName) {
-    const key = normalizeEquipmentAttrNameForPending(attrName);
+  function getEquipmentPendingState(char, attrName) {
+    const key = equipmentSyncKey(char, attrName);
     if (!key) return null;
     pruneEquipmentPendingStates();
     return EQUIPMENT_PENDING_STATES.get(key) || null;
@@ -5225,11 +5296,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     return pickRowFieldValue(fields, candidates);
   }
 
-  function getInventoryRowEquipped(row, equipField) {
+  function getInventoryRowEquipped(char, row, equipField) {
     if (!equipField) return false;
 
     const fullAttrName = getInventoryRowEquipmentAttrName(row, equipField);
-    const pending = getEquipmentPendingState(fullAttrName);
+    const pending = getEquipmentPendingState(char, fullAttrName);
     if (pending) return Boolean(pending.checked);
 
     const checkbox = findRepeatingSheetCheckbox('repeating_inventory', row.rowId, equipField);
@@ -5260,7 +5331,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         'equip',
       ]);
 
-      if (opts.equippedOnly && !getInventoryRowEquipped(row, equipField)) return;
+      if (opts.equippedOnly && !getInventoryRowEquipped(char, row, equipField)) return;
 
       const countRaw = getInventoryRowFieldValue(row, ['itemcount', 'count', 'qty', 'quantity']);
       const weightRaw = getInventoryRowFieldValue(row, ['itemweight', 'weight', 'lbs', 'lb']);
@@ -5291,93 +5362,61 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
 
   function scheduleEquipmentSyncAfterChange(char, attrName, checked, options = null) {
-    if (!char || !attrName) return;
-
-    if (EQUIPMENT_SYNC_TIMER) {
-      clearTimeout(EQUIPMENT_SYNC_TIMER);
-      EQUIPMENT_SYNC_TIMER = null;
-    }
+    const key = equipmentSyncKey(char, attrName);
+    if (!key || getSelectedChar() !== char) return;
 
     const opts = { nativeSheetSynced: false, checkedValue: '1', ...(options || {}) };
-    const selectedCharId = getCharacterId(char);
     const nextValue = checked ? String(opts.checkedValue || '1') : '0';
     const delays = [0, 90, 250, 650, 1300];
-    let attempt = 0;
-
-    setEquipmentPendingState(attrName, checked);
-
+    const characterId = getCharacterId(char);
     const observedModelMatches = () => {
       const attr = getCharAttrModel(char, attrName);
-      if (!attr) return false;
-      return sheetCheckboxValue(attr.get('current')) === Boolean(checked);
+      return Boolean(attr && sheetCheckboxValue(attr.get('current')) === Boolean(checked));
     };
 
-    const run = () => {
-      const activeChar = getSelectedChar();
-      if (selectedCharId && getCharacterId(activeChar) !== selectedCharId) return;
+    setEquipmentPendingState(char, attrName, checked);
+    setHudSyncStatus('sync', 'Synchronisation equipement');
 
+    EQUIPMENT_SYNC_QUEUE.start(key, delays, (attempt) => {
+      if (getSelectedChar() !== char) return false;
       invalidateRepeatingSectionCacheForAttrName(char, attrName);
 
-      // If the real Roll20 sheet checkbox was clicked, do not overwrite weighttotal ourselves:
-      // the D&D sheet worker is the source of truth. Manual recompute was causing stale 39.16
-      // values to be written back after re-checking an item.
-      if (!opts.nativeSheetSynced) {
-        setCharAttrValue(char, attrName, nextValue);
-        invokeSheetFunction('update_inventory');
-        invokeSheetFunction('update_inventory_totals');
-        invokeSheetFunction('update_inventory_total');
-        invokeSheetFunction('update_weight');
-        invokeSheetFunction('update_encumbrance');
-        invokeSheetFunction('update_load');
-        invokeSheetFunction('update_carried_weight');
-        invokeSheetFunction('update_carry_weight');
-        invokeSheetFunction('update_equipment');
-        recomputeInventoryWeightTotal(char);
-      } else {
-        invokeSheetFunction('update_inventory');
-        invokeSheetFunction('update_inventory_totals');
-        invokeSheetFunction('update_inventory_total');
-        invokeSheetFunction('update_weight');
-        invokeSheetFunction('update_encumbrance');
+      // Write the fallback model once, never replay a stale user intent on retries.
+      // Native sheet workers remain authoritative when their checkbox was clicked.
+      if (!opts.nativeSheetSynced && attempt === 0) setCharAttrValue(char, attrName, nextValue);
+      if (getSelectedChar() !== char) return false;
+
+      const functions = ['update_inventory', 'update_inventory_totals', 'update_inventory_total', 'update_weight', 'update_encumbrance'];
+      if (!opts.nativeSheetSynced) functions.push('update_load', 'update_carried_weight', 'update_carry_weight', 'update_equipment');
+      for (const name of functions) {
+        if (getSelectedChar() !== char) return false;
+        invokeSheetFunction(name);
       }
+      if (getSelectedChar() !== char) return false;
+      if (observedModelMatches()) clearEquipmentPendingState(char, attrName);
+      // The fallback path retains its existing weight recomputation contract.
+      if (!opts.nativeSheetSynced) recomputeInventoryWeightTotal(char);
 
       renderHpState();
-      if (currentSection === 'equipment' && currentPopup) {
-        refreshOpenPopupContent('equipment', { force: true });
-      }
+      if (currentSection === 'equipment' && currentPopup) refreshOpenPopupContent('equipment', { force: true });
       updateHudSyncIndicator();
-
-      attempt += 1;
-      if (attempt < delays.length) {
-        EQUIPMENT_SYNC_TIMER = setTimeout(run, delays[attempt]);
-      } else {
-        EQUIPMENT_SYNC_TIMER = null;
-        if (observedModelMatches()) {
-          clearEquipmentPendingState(attrName);
-        } else {
-          // Keep a short-lived HUD-side override so the popup does not bounce back while
-          // Roll20 finishes propagating the repeating checkbox state.
-          setEquipmentPendingState(attrName, checked);
-        }
-        invalidateRepeatingSectionCacheForAttrName(char, attrName);
-        if (currentSection === 'equipment' && currentPopup) {
-          refreshOpenPopupContent('equipment', { force: true });
-        }
-        updateHudSyncIndicator();
-        pushHudDebugEvent('equipment:sync-complete', {
-          attrName,
-          checked,
-          observed: observedModelMatches(),
-          nativeSheetSynced: opts.nativeSheetSynced,
-          weight: getInventoryWeightSyncState(char),
-        }, { dedupeMs: 0 });
-      }
-    };
-
-    setHudSyncStatus('sync', 'Synchronisation equipement');
-    EQUIPMENT_SYNC_TIMER = setTimeout(run, delays[attempt]);
+      return true;
+    }, (result, error) => {
+      clearEquipmentPendingState(char, attrName);
+      if (getSelectedChar() !== char) return;
+      invalidateRepeatingSectionCacheForAttrName(char, attrName);
+      if (currentSection === 'equipment' && currentPopup) refreshOpenPopupContent('equipment', { force: true });
+      updateHudSyncIndicator();
+      const observed = result === 'done' && observedModelMatches();
+      if (!observed) setHudSyncStatus('warn', 'Synchronisation equipement non confirmee');
+      pushHudDebugEvent('equipment:sync-complete', {
+        characterId, attrName, checked, observed, result,
+        error: error ? String(error) : '',
+        nativeSheetSynced: opts.nativeSheetSynced,
+        weight: getInventoryWeightSyncState(char),
+      }, { dedupeMs: 0 });
+    });
   }
-
 
   function getEquipmentState() {
     const char = getSelectedChar();
@@ -5414,7 +5453,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       ]);
 
       const equipAttr = `repeating_inventory_${row.rowId}_${equipField || 'equipped'}`;
-      const equipped = getInventoryRowEquipped(row, equipField);
+      const equipped = getInventoryRowEquipped(char, row, equipField);
 
       ensureCategory(currentCategory).push({
         key: `equip:${row.rowId}`,
@@ -8716,7 +8755,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
         let syncedThroughSheetUi = false;
         setHudSyncStatus('sync', 'Synchronisation equipement');
         pushHudDebugEvent('equipment:toggle', { attrName, checked, checkedValue, nextValue }, { dedupeMs: 0 });
-        setEquipmentPendingState(attrName, checked);
+        setEquipmentPendingState(char, attrName, checked);
 
         syncedThroughSheetUi = setSheetCheckboxByAttrName(attrName, checked);
 

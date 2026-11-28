@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / os.environ.get('HUD_SCRIPT', 'roll20_hud.user.js')
 
 
-def fixture(browser, gm, restricted=False):
+def fixture(browser, gm, restricted=False, inventory=False):
     page = browser.new_page(viewport={'width': 1600, 'height': 900})
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -53,6 +53,21 @@ def fixture(browser, gm, restricted=False):
             window.is_gm = true;
             fixture.a.set('controlledby', 'other');
             fixture.b.set('controlledby', 'other');
+        }""")
+    if inventory:
+        page.evaluate("""() => {
+            for (const char of [fixture.a, fixture.b]) {
+                const values = {weighttotal:'0',
+                    repeating_inventory_rowA_itemname:'Rope',
+                    repeating_inventory_rowA_itemweight:'2',
+                    repeating_inventory_rowA_itemcount:'1',
+                    repeating_inventory_rowA_equipped:'0',
+                    repeating_inventory_rowB_itemname:'Torch',
+                    repeating_inventory_rowB_itemweight:'3',
+                    repeating_inventory_rowB_itemcount:'1',
+                    repeating_inventory_rowB_equipped:'0'};
+                for (const [name,current] of Object.entries(values)) char.attribs.create({name,current});
+            }
         }""")
     page.add_script_tag(path=str(SCRIPT))
     return page, errors

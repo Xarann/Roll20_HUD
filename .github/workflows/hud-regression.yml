@@ -24,11 +24,15 @@ jobs:
       - run: python -m playwright install --with-deps chromium
       - run: python tests/test_hud.py
       - run: python tests/test_business.py
+      - run: python tests/test_equipment.py
       - run: python tests/test_hud.py
         env:
           HUD_SCRIPT: dist/roll20-hud-react.user.js
           HUD_EXPECTED_VERSION: 9.0.0-alpha.1
       - run: python tests/test_business.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+      - run: python tests/test_equipment.py
         env:
           HUD_SCRIPT: dist/roll20-hud-react.user.js
       - uses: actions/upload-artifact@v4
