@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Roll20 HUD Next (Full)
 // @namespace    http://tampermonkey.net/
-// @version      8.20
+// @version      8.21
 // @match        https://app.roll20.net/editor/?viewas=
 // @grant        none
 // ==/UserScript==
@@ -28,6 +28,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   let currentPopup = null;
   let currentSection = null;
   let SCALE = parseFloat(localStorage.getItem('tm_hud_scale') || '1');
+  SCALE = Number.isFinite(SCALE) ? Math.max(0.6, Math.min(1.6, SCALE)) : 1;
   let ROLL_MODE = localStorage.getItem('tm_roll_mode') || 'normal';
   const HUD_AC_BASE_ATTR = 'tm_hud_ac_base';
   const HUD_AC_PREV_MOD_ATTR = 'tm_hud_ac_prev_mod';
@@ -1679,7 +1680,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     const weight = char ? getInventoryWeightSyncState(char) : { rows: 0, computed: '', sheet: '', ok: false };
 
     return {
-      version: '8.18',
+      version: '8.21',
       status: HUD_SYNC_STATUS,
       reason: HUD_SYNC_REASON,
       mode: isCurrentPlayerGm() ? 'MJ' : 'PJ',
@@ -1787,7 +1788,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
   function installHudDebugApi() {
     window.__ROLL20_HUD_DEBUG__ = {
-      version: '8.18',
+      version: '8.21',
       snapshot: buildHudDebugSnapshot,
       refresh: () => {
         refreshHudForCurrentCharacter(false);
@@ -8076,6 +8077,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     }
   `;
   document.head.appendChild(style);
+  constrainHudPosition(true);
 
 /* ================= POPUP ================= */
 
@@ -8090,6 +8092,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
             data-hud-drag-handle="1"
             data-label="Maintenir et glisser pour déplacer le HUD">⌖</button>
         </div>
+        <div class="tm-cell"><button type="button" class="tm-scale-btn" data-hud-reset="1" data-label="Réinitialiser la position (Ctrl+Alt+H)" aria-label="Réinitialiser la position">↺</button></div>
       </div>
     `;
   }
@@ -8243,6 +8246,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     currentPopup = popup;
     currentSection = sec;
     syncPopupToggleAccessibility();
+    if (sec === 'settings') constrainHudPosition(true);
 
     if (sec === 'characters') {
       requestAnimationFrame(() => {
@@ -8261,6 +8265,37 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     root.style.transform = `translate(calc(-50% + ${HUD_SHIFT_RIGHT_PERCENT}% + ${HUD_DRAG_X}px), ${HUD_DRAG_Y}px) scale(${SCALE})`;
   }
 
+  // Bounds use rendered CSS pixels, including the HUD scale and transform origin.
+  function constrainHudPosition(persist = false) {
+    const rect = root.getBoundingClientRect();
+    const settings = root.querySelector('.tm-popup-settings')?.getBoundingClientRect();
+    const left = Math.min(rect.left, settings?.left ?? rect.left);
+    const top = Math.min(rect.top, settings?.top ?? rect.top);
+    const right = Math.max(rect.right, settings?.right ?? rect.right);
+    const bottom = Math.max(rect.bottom, settings?.bottom ?? rect.bottom);
+    const width = document.documentElement.clientWidth;
+    const height = document.documentElement.clientHeight;
+    if (!width || !height || !rect.width || !rect.height) return;
+    const margin = 4;
+    // Oversized layouts keep the left/top controls reachable rather than oscillating.
+    const dx = right - left > width - 2 * margin ? margin - left : Math.max(margin - left, Math.min(0, width - margin - right));
+    const dy = bottom - top > height - 2 * margin ? margin - top : Math.max(margin - top, Math.min(0, height - margin - bottom));
+    if (dx || dy) {
+      HUD_DRAG_X += dx;
+      HUD_DRAG_Y += dy;
+      applyHudTransform();
+    }
+    if (persist) persistHudTransform();
+  }
+
+  function resetHudPosition() {
+    stopHudDrag();
+    HUD_DRAG_X = 0;
+    HUD_DRAG_Y = 0;
+    applyHudTransform();
+    constrainHudPosition(true);
+  }
+
   function persistHudTransform() {
     localStorage.setItem('tm_hud_scale', String(SCALE));
     localStorage.setItem('tm_hud_drag_x', String(HUD_DRAG_X));
@@ -8270,7 +8305,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   function updateScale(delta) {
     SCALE = Math.max(0.6, Math.min(1.6, SCALE + delta));
     applyHudTransform();
-    persistHudTransform();
+    constrainHudPosition(true);
   }
 
   function startHudDrag(event, handle) {
@@ -8301,6 +8336,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     HUD_DRAG_X = HUD_DRAG_STATE.originX + dx;
     HUD_DRAG_Y = HUD_DRAG_STATE.originY + dy;
     applyHudTransform();
+    constrainHudPosition();
   }
 
   function stopHudDrag(event = null) {
@@ -8364,6 +8400,19 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     stopHudDrag(e);
   });
 
+  window.addEventListener('resize', () => {
+    stopHudDrag();
+    constrainHudPosition(true);
+  });
+  window.addEventListener('blur', () => stopHudDrag());
+  window.addEventListener('keydown', (event) => {
+    if (event.ctrlKey && event.altKey && !event.metaKey && !event.shiftKey && event.code === 'KeyH') {
+      event.preventDefault();
+      event.stopPropagation();
+      resetHudPosition();
+    }
+  }, true);
+
   function applyLeftCtrlEasterEggTooltips(enabled) {
     if (!root) return;
 
@@ -8415,6 +8464,11 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
       }
 
       if (btn.dataset.hudDragHandle) {
+        return;
+      }
+
+      if (btn.dataset.hudReset) {
+        resetHudPosition();
         return;
       }
 
