@@ -2503,8 +2503,10 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
     // On DD5e Legacy, some damage formulas are baked in attack rows and need a native refresh.
     const isAttackAction = /\|repeating_attack_[^|]+_attack}/i.test(command);
     if (isAttackAction && hasAnyActiveGlobalModifierByKey('damage')) {
+      const char = getSelectedChar();
       triggerNativeRecalc('damage');
       setTimeout(() => {
+        if (getSelectedChar() !== char) return;
         ta.value = command;
         ta.dispatchEvent(new Event('input', { bubbles: true }));
         send.click();
@@ -6329,7 +6331,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function readSpellRowStateFromDom(rowEl) {
-    if (!(rowEl instanceof Element)) return null;
+    if (!isElementNode(rowEl) || !isOwnedSheetNode(rowEl)) return null;
 
     const gatherControlsByName = (attrName, preferClass = '') => {
       const escName = escapeAttrSelectorValue(attrName);

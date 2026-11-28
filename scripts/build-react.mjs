@@ -11,7 +11,7 @@ const result = await build({
   build: {
     target: 'es2020',
     lib: {
-      entry: join(root, 'src/react/settings.tsx'),
+      entry: join(root, 'src/react/panels.tsx'),
       name: 'Roll20HudReact',
       formats: ['iife'],
       fileName: 'hud-react',
@@ -34,16 +34,18 @@ function replaceOnce(from, to) {
 }
 replaceOnce('// @name         Roll20 HUD Next (Full)', '// @name         Roll20 HUD Next (React alpha)');
 replaceOnce('// @namespace    http://tampermonkey.net/', '// @namespace    http://tampermonkey.net/roll20-hud-react-alpha');
-replaceOnce('// @version      8.21', '// @version      9.0.0-alpha.1');
+replaceOnce('// @version      8.21', '// @version      9.0.0-alpha.2');
 if (source.split("version: '8.21'").length !== 3) throw new Error('Unexpected debug version count');
-source = source.replaceAll("version: '8.21'", "version: '9.0.0-alpha.1'");
+source = source.replaceAll("version: '8.21'", "version: '9.0.0-alpha.2'");
 const licenses = ['react', 'react-dom', 'scheduler'].map(name =>
   '/* ' + name + '\n' + readFileSync(join(root, 'node_modules', name, 'LICENSE'), 'utf8').replaceAll('*/', '* /') + '\n*/'
 ).join('\n');
 replaceOnce("  'use strict';", "  'use strict';\n" + licenses + "\n" + chunks[0].code + "\n");
-replaceOnce('    if (currentPopup) currentPopup.remove();', '    if (currentPopup) {\n      if (currentSection === "settings") Roll20HudReact.unmountSettings(currentPopup);\n      currentPopup.remove();\n    }');
-replaceOnce('    if (!currentPopup || !currentSection || section !== currentSection) return false;', '    if (!currentPopup || !currentSection || section !== currentSection) return false;\n    if (currentSection === "settings") return false; // React owns this subtree.');
-replaceOnce('    popup.innerHTML = buildPopupContent(sec);', '    if (sec !== "settings") popup.innerHTML = buildPopupContent(sec);');
-replaceOnce('    getPopupMountTarget(sec, el).appendChild(popup);', '    getPopupMountTarget(sec, el).appendChild(popup);\n    if (sec === "settings") Roll20HudReact.mountSettings(popup);');
+replaceOnce('  function buildPopupContent(sec) {', "  // React receives plain serializable presentation data only.\n  function getReactPanelModel(sec) {\n    switch (sec) {\n      case 'settings': return { kind: 'settings' };\n      case 'attr':\n      case 'jds':\n      case 'skill': {\n        const cols = sec === 'attr'\n          ? [['strength','dexterity','constitution'],['intelligence','wisdom','charisma']]\n          : sec === 'jds'\n          ? [['save_strength','save_dexterity','save_constitution'],['save_intelligence','save_wisdom','save_charisma']]\n          : Array.from({length:6}, (_, i) => [SKILLS[i],SKILLS[i+6],SKILLS[i+12]]);\n        const rows = [0,1,2].map(i => cols.map(col => ({ cmd: col[i], label: LABELS[col[i]], image: icon(col[i]) })));\n        return {kind:'commands',rows};\n      }\n      case 'combat': return {kind:'combat',actions:getCombatActions()};\n      case 'resource': {\n        const items=getResourcesState(); updateResourcePanelWidth(items);\n        return {kind:'resource',items};\n      }\n      case 'currency': {\n        const state=getCurrencyState();\n        return {kind:'currency',items:state.items,total:formatPoTotal(state.totalPo)};\n      }\n      case 'characters': {\n        const chars=getAvailableCharacters();\n        const active=getSelectedChar();\n        const query=String(CHARACTER_FILTER_QUERY||'').trimStart();\n        const token=normalizeSheetTypeToken(query);\n        const items=chars.filter(char=>!token||normalizeSheetTypeToken(getCharacterDisplayName(char)).includes(token)).map((char,index)=>({\n          id:getCharacterId(char),name:getCharacterDisplayName(char),...getCharacterSheetTypeUi(char),\n          index,active:getCharacterId(char)===getCharacterId(active)\n        })).reverse();\n        return {kind:'characters',total:chars.length,query,activeName:getCharacterDisplayName(active),activeType:getCharacterSheetTypeUi(active),items};\n      }\n      case 'equipment': return {kind:'equipment',...getEquipmentState()};\n      case 'mods': if (!isCurrentPlayerGm()) return {kind:'modifiers',categories:getGlobalModifiersState()};\n      // fall through: MJ uses the traits view\n      case 'traits': {\n        const state=getTraitsState();\n        return {kind:'traits',selected:state.selected,groups:state.groups.map(group=>({...group,className:traitSourceClass(group.source),open:Boolean(TRAIT_SOURCE_OPEN[group.source])}))};\n      }\n      case 'spells': {\n        const state=getSpellsState();\n        // getSpellsState already merges the explicitly owned sheet DOM flags.\n        return {kind:'spells',...state,levels:state.levels.map(group=>({...group,open:Boolean(SPELL_LEVEL_OPEN[group.level])}))};\n      }\n      default: throw new Error('Unsupported panel: '+sec);\n    }\n  }\n" + '\n  function buildPopupContent(sec) {');
+replaceOnce('    if (currentPopup) currentPopup.remove();', '    if (currentPopup) { Roll20HudReact.unmountPanel(currentPopup); currentPopup.remove(); }');
+replaceOnce('    const content = buildPopupContent(currentSection);\n    CURRENT_POPUP_CHAR = getSelectedChar();\n    if (!content) return false;\n    if (!opts.force && currentPopup.innerHTML === content) return false;','    const model = getReactPanelModel(currentSection);\n    CURRENT_POPUP_CHAR = getSelectedChar();');
+replaceOnce('    currentPopup.innerHTML = content;', '    if (!Roll20HudReact.renderPanel(currentPopup, currentSection, model, Boolean(opts.force))) return false;');
+replaceOnce('    popup.innerHTML = buildPopupContent(sec);', '');
+replaceOnce('    getPopupMountTarget(sec, el).appendChild(popup);', '    getPopupMountTarget(sec, el).appendChild(popup);\n    Roll20HudReact.renderPanel(popup, sec, getReactPanelModel(sec));');
 mkdirSync(join(root, 'dist'), { recursive: true });
 writeFileSync(join(root, 'dist/roll20-hud-react.user.js'), source);
