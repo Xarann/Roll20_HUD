@@ -16,9 +16,21 @@ jobs:
           node-version: '22'
       - run: npm install --ignore-scripts --no-audit --no-fund
       - run: npm test
+      - run: npm run build:react
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
       - run: python -m pip install -r requirements-test.txt
       - run: python -m playwright install --with-deps chromium
       - run: python tests/test_hud.py
+      - run: python tests/test_hud.py
+        env:
+          HUD_SCRIPT: dist/roll20-hud-react.user.js
+          HUD_EXPECTED_VERSION: 9.0.0-alpha.1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roll20-hud-react-alpha
+          path: |
+            dist/roll20-hud-react.user.js
+            package-lock.json
+          if-no-files-found: error

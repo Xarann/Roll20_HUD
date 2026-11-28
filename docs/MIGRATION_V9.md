@@ -32,3 +32,9 @@ The current checkpoint passed 6 unit cases and 10 browser checks. The browser te
 5. Exercise small/large viewports, keyboard navigation, popup focus, cache invalidation, event cleanup, and performance; qualify actual Roll20 PJ/MJ, including Jumpgate, in an authorized test campaign before release.
 
 Do not claim complete migration or real Roll20 compatibility from the isolated tests.
+
+## Checkpoint 2 — React settings pilot
+
+The legacy 8.21 userscript stays the installation baseline. The alpha is a separately named userscript produced by `npm run build:react` in `dist/roll20-hud-react.user.js`. It embeds React and React DOM through Vite; no React CDN or second runtime file is needed. The settings popup is the first React-owned subtree, mounted synchronously and unmounted on close, with existing delegated actions preserved. The other panels remain legacy. Do not enable both userscripts simultaneously.
+
+CI builds and type-checks the alpha, runs the same Chromium tests on both variants plus React mount/unmount/remount, and uploads the alpha artifact only on success. Initial CI used ubuntu-latest (Ubuntu 26.04, unsupported by Playwright 1.57); the runner is now pinned to Ubuntu 24.04. A live Roll20 campaign is still required for final qualification.

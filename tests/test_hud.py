@@ -3,7 +3,9 @@ import os
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'roll20_hud.user.js'
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / os.environ.get('HUD_SCRIPT', 'roll20_hud.user.js')
+EXPECTED_VERSION = os.environ.get('HUD_EXPECTED_VERSION', '8.21')
 
 
 def run(browser):
@@ -49,6 +51,13 @@ def run(browser):
     print('PASS restore invalid scale and extreme position')
     page.locator('[data-sec=settings]').click()
     inside(page)
+    if EXPECTED_VERSION.startswith('9.'):
+        assert page.locator('[data-hud-react=settings]').count() == 1
+        page.locator('[data-sec=settings]').click()
+        assert page.locator('[data-hud-react=settings]').count() == 0
+        page.locator('[data-sec=settings]').click()
+        assert page.locator('[data-hud-react=settings]').count() == 1
+        print('PASS React settings mount, unmount and remount')
     drag(page, 1598, 898)
     print('PASS drag constrained right/bottom')
     drag(page, 1, 1)
@@ -76,7 +85,7 @@ def run(browser):
     page = fixture(1280, 720, saved)
     inside(page)
     print('PASS restore persisted position in fresh document')
-    assert page.evaluate('window.__ROLL20_HUD_DEBUG__.version') == '8.21'
+    assert page.evaluate('window.__ROLL20_HUD_DEBUG__.version') == EXPECTED_VERSION
     assert not errors, errors
     print('PASS debug version and no page exceptions')
     page.close()
