@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / os.environ.get('HUD_SCRIPT', 'roll20_hud.user.js')
 
 
-def fixture(browser, gm):
+def fixture(browser, gm, restricted=False):
     page = browser.new_page(viewport={'width': 1600, 'height': 900})
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -47,6 +47,13 @@ def fixture(browser, gm):
       window.d20 = {engine: {canvas: {getActiveObjects: () => gm ? [token] : [], on() {}}}};
       window.fixture = {a, b, n, token, attr: (char, name) => char.attribs.models.find(attr => attr.get('name') === name)?.get('current')};
     }''', gm)
+    if restricted:
+        page.evaluate("""() => {
+            currentPlayer.set('is_gm', '0');
+            window.is_gm = true;
+            fixture.a.set('controlledby', 'other');
+            fixture.b.set('controlledby', 'other');
+        }""")
     page.add_script_tag(path=str(SCRIPT))
     return page, errors
 
@@ -110,6 +117,13 @@ def run(browser):
     expect(page.locator('[data-sec=characters]')).to_have_attribute('aria-disabled', 'true')
     assert not errors, errors
     print('PASS MJ token selection, token HP write and no sheet HP mutation')
+    page.close()
+    page, errors = fixture(browser, False, restricted=True)
+    hp(page, '--')
+    assert page.evaluate('window.__ROLL20_HUD_DEBUG__.snapshot().character?.id || ""') == ''
+    assert attr(page, 'a', 'hp') == '8' and attr(page, 'n', 'npc_hp') == '12'
+    assert not errors, errors
+    print('PASS PJ with no controlled character and stale GM flag fails closed')
     page.close()
 
 

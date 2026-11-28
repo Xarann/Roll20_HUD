@@ -40,3 +40,9 @@ The legacy 8.21 userscript stays the installation baseline. The alpha is a separ
 CI builds and type-checks the alpha, runs the same Chromium tests on both variants plus React mount/unmount/remount, and uploads the alpha artifact only on success. Initial CI used ubuntu-latest (Ubuntu 26.04, unsupported by Playwright 1.57); the runner is now pinned to Ubuntu 24.04. A live Roll20 campaign is still required for final qualification.
 
 The legacy compiler now uses an empty typeRoots directory to keep its isolated geometry compilation independent of React's ambient type declarations. Six additional local Chromium checks exercise simulated Roll20 character/token models (HP caps, player filtering and character switching, resource cap, currency, advantage mode, GM token HP write without modifying NPC sheet HP). Both legacy and alpha are tested in CI. These fixtures do not emulate live Roll20 worker timing or authorization.
+
+## Checkpoint 3 — typed Roll20 model boundary
+
+`src/roll20/models.ts` owns the first character/attribute boundary: player identity, explicit GM flag interpretation, available character selection, attribute lookup and attribute writes. The generated legacy region is checked by the build. An explicit false GM value takes precedence over stale global hints; unknown values are not GM. The historical fallback exposing every loaded character when no controlled character exists is removed. Delayed writes through the central attribute setter also recheck object membership in the available list. This is a conservative HUD-side policy, not a substitute for Roll20 server authorization. Other direct model writes and token selection hooks still need migration and audit. Attribute mutation return values indicate local operations, not server acknowledgement.
+
+Tests add 9 model contract cases and a restricted-player browser fixture. Dependency lock transport is temporary and will be removed once the CI-produced lock is committed.

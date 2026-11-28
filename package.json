@@ -5,7 +5,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "check": "node scripts/build.mjs --check && node --check roll20_hud.user.js",
-    "test": "npm run check && node --test tests/viewport.test.mjs",
+    "test": "npm run check && node --test tests/*.test.mjs",
     "build:react": "tsc -p tsconfig.react.json && node scripts/build-react.mjs && node --check dist/roll20-hud-react.user.js"
   },
   "devDependencies": {

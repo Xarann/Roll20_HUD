@@ -131,16 +131,77 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
 
 /* ================= CHARACTER ================= */
 
-  function getPlayerId() {
-    return window.currentPlayer?.id;
+  // BEGIN GENERATED: roll20/models.ts
+  "use strict";
+  function roll20Read(model, key) {
+      try {
+          return typeof model?.get === 'function' ? model.get(key) : undefined;
+      }
+      catch {
+          return undefined;
+      }
   }
+  function roll20Models(collection) {
+      return Array.isArray(collection?.models)
+          ? collection.models.filter((model) => Boolean(model && typeof model === 'object' && typeof model.get === 'function'))
+          : [];
+  }
+  function roll20PlayerId(host) {
+      return String(host.currentPlayer?.id ?? '').trim();
+  }
+  function roll20IsGm(host) {
+      const value = roll20Read(host.currentPlayer, 'is_gm') ?? host.currentPlayer?.is_gm ?? host.is_gm;
+      return value === true || value === 1 || value === '1' || value === 'true';
+  }
+  function roll20CharacterId(model) {
+      return String(model?.id || roll20Read(model, '_id') || '').trim();
+  }
+  function roll20AvailableCharacters(host) {
+      const chars = roll20Models(host.Campaign?.characters);
+      if (roll20IsGm(host))
+          return chars;
+      const playerId = roll20PlayerId(host);
+      return chars.filter(char => {
+          const controllers = String(roll20Read(char, 'controlledby') ?? '').split(',').map(value => value.trim());
+          return controllers.includes('all') || Boolean(playerId && controllers.includes(playerId));
+      });
+  }
+  function roll20FindAttribute(char, name) {
+      if (!name)
+          return null;
+      const models = roll20Models(char?.attribs);
+      // A failed attribute lookup must not look like a missing attribute to a writer.
+      const exact = models.find(attr => attr.get('name') === name);
+      return exact ?? models.find(attr => String(attr.get('name') ?? '').toLowerCase() === name.toLowerCase()) ?? null;
+  }
+  function roll20WriteAttribute(char, name, value) {
+      if (!char || !name)
+          return false;
+      const attr = roll20FindAttribute(char, name);
+      if (attr) {
+          // Do not suppress mutation errors or claim server acknowledgement.
+          if (typeof attr.set !== 'function' || typeof attr.get !== 'function')
+              return false;
+          if (String(attr.get('current') ?? '') === String(value ?? ''))
+              return false;
+          attr.set('current', value);
+          if (typeof attr.save === 'function')
+              attr.save();
+          return true;
+      }
+      if (typeof char.attribs?.create !== 'function')
+          return false;
+      char.attribs.create({ name, current: value });
+      return true;
+  }
+  // END GENERATED: roll20/models.ts
 
   function isCurrentPlayerGm() {
-    return Boolean(window.currentPlayer?.get?.('is_gm') || window.currentPlayer?.is_gm || window.is_gm);
+    return roll20IsGm(window);
   }
 
   function getCharacterId(char) {
-    return String(char?.id || char?.get?.('_id') || '').trim();
+    return roll20CharacterId(char);
   }
 
   function getCharacterDisplayName(char) {
@@ -184,27 +245,7 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function getAvailableCharacters() {
-    const chars = window.Campaign?.characters?.models || [];
-    if (!chars.length) return [];
-
-    const playerId = getPlayerId();
-    const isGm = isCurrentPlayerGm();
-
-    const controlled = chars.filter((char) => {
-      if (!char) return false;
-      if (isGm) return true;
-
-      const controlledBy = String(char.get('controlledby') || '')
-        .split(',')
-        .map((value) => value.trim())
-        .filter(Boolean);
-
-      if (!controlledBy.length) return false;
-      if (controlledBy.includes('all')) return true;
-      return Boolean(playerId && controlledBy.includes(playerId));
-    });
-
-    return controlled.length ? controlled : chars;
+    return roll20AvailableCharacters(window);
   }
 
   function autoDetectCharacter() {
@@ -2882,36 +2923,15 @@ const BASE = 'https://raw.githubusercontent.com/Xarann/Roll20_HUD/main/icons/';
   }
 
   function getCharAttrModel(char, name) {
-    const models = char?.attribs?.models || [];
-    const exact = models.find((a) => a.get('name') === name);
-    if (exact) return exact;
-
-    const needle = String(name || '').toLowerCase();
-    if (!needle) return null;
-    return models.find((a) => String(a.get('name') || '').toLowerCase() === needle) || null;
+    return roll20FindAttribute(char, name);
   }
 
   function setCharAttrValue(char, name, value) {
-    if (!char) return false;
-
-    const attr = getCharAttrModel(char, name);
-    if (attr) {
-      const current = attr.get('current');
-      const changed = String(current ?? '') !== String(value ?? '');
-      if (!changed) return false;
-      attr.set('current', value);
-      if (typeof attr.save === 'function') attr.save();
-      invalidateRepeatingSectionCacheForAttrName(char, name);
-      return true;
-    }
-
-    if (char.attribs && typeof char.attribs.create === 'function') {
-      char.attribs.create({ name, current: value });
-      invalidateRepeatingSectionCacheForAttrName(char, name);
-      return true;
-    }
-
-    return false;
+    // Check access again at the time of writing, including delayed callbacks.
+    if (!char || !getAvailableCharacters().includes(char)) return false;
+    const changed = roll20WriteAttribute(char, name, value);
+    if (changed) invalidateRepeatingSectionCacheForAttrName(char, name);
+    return changed;
   }
 
   function buildAdvantageFormula(mode, currentRaw) {
